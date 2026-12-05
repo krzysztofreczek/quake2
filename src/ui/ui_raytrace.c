@@ -71,7 +71,7 @@ static void RT_EnsureCvars(void)
 	Cvar_Get("rt_exposure", "2.6", CVAR_ARCHIVE);
 	Cvar_Get("rt_lightscale", "1.35", CVAR_ARCHIVE);
 	Cvar_Get("rt_skylight", "2.4", CVAR_ARCHIVE);
-	Cvar_Get("rt_reflect", "0", CVAR_ARCHIVE);
+	Cvar_Get("rt_reflect", "0.25", CVAR_ARCHIVE);
 	Cvar_Get("rt_threads", "0", CVAR_ARCHIVE);
 	Cvar_Get("rt_weapons", "1", CVAR_ARCHIVE);
 }
@@ -120,9 +120,9 @@ static void RT_ModeFunc(void *unused)
 	/* Path-trace needs a usable resolution; low quality was scale 8 → 160px */
 	if (mode >= 2 && Cvar_VariableIntValue("rt_scale") >= 6)
 		Cvar_SetValue("rt_scale", 2);
-	/* Hybrid raytracing: enable a mild reflection overlay if none set */
-	if (mode == 1 && Cvar_VariableValue("rt_reflect") < 0.15f)
-		Cvar_SetValue("rt_reflect", 0.35f);
+	/* Hybrid / lightmaps: ensure a mild baked reflection layer if none set */
+	if (mode <= 1 && Cvar_VariableValue("rt_reflect") < 0.15f)
+		Cvar_SetValue("rt_reflect", 0.25f);
 }
 
 static void RT_QualityFunc(void *unused)
@@ -256,7 +256,7 @@ static void RT_MenuInit(void)
 	s_rt_mode_box.generic.name = "lighting";
 	s_rt_mode_box.generic.callback = RT_ModeFunc;
 	s_rt_mode_box.itemnames = mode_names;
-	s_rt_mode_box.generic.statusbar = "Lightmaps=fast GI bake; raytracing=+reflections; path=fullscreen";
+	s_rt_mode_box.generic.statusbar = "Lightmaps=GI+reflect bake; raytracing=same; path=fullscreen";
 
 	s_rt_quality_box.generic.type = MTYPE_SPINCONTROL;
 	s_rt_quality_box.generic.x = 0;
@@ -316,7 +316,7 @@ static void RT_MenuInit(void)
 	s_rt_reflect_slider.generic.callback = RT_ReflectFunc;
 	s_rt_reflect_slider.minvalue = 0;
 	s_rt_reflect_slider.maxvalue = 10;
-	s_rt_reflect_slider.generic.statusbar = "0=off; set above 2 to force noisy screen reflections";
+	s_rt_reflect_slider.generic.statusbar = "Baked reflection layer on all surfaces; 0 = off";
 
 	s_rt_threads_box.generic.type = MTYPE_SPINCONTROL;
 	s_rt_threads_box.generic.x = 0;

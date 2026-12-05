@@ -127,8 +127,10 @@ typedef struct image_s
 #define MAX_TEXTURE_UNITS	2
 
 #define	TEXNUM_LIGHTMAPS	1024
-#define	TEXNUM_SCRAPS		1152
-#define	TEXNUM_IMAGES		1153
+#define	MAX_LIGHTMAPS		128
+#define	TEXNUM_REFLECTMAPS	(TEXNUM_LIGHTMAPS + MAX_LIGHTMAPS)	/* 1152 */
+#define	TEXNUM_SCRAPS		(TEXNUM_REFLECTMAPS + MAX_LIGHTMAPS)	/* 1280 */
+#define	TEXNUM_IMAGES		(TEXNUM_SCRAPS + 1)
 
 #define	MAX_GLTEXTURES		1024
 
@@ -369,7 +371,9 @@ void		R_RayShutdown(void);
 qboolean	R_RayTraceActive(void);
 qboolean	R_RayTraceFrame(void);
 void		R_RayPostFrame(void);
+void		R_RayDrawReflectLayer(void);
 qboolean	R_RayLightmapMode(void);
+qboolean	R_RayLightmapsPending(void);
 qboolean	R_RayPathMode(void);
 void		R_RayApplySurfaceLight(const msurface_t *surf, float *blocklights, int size);
 qboolean	R_RaySoftDlights(const msurface_t *surf, float *blocklights);
@@ -473,6 +477,7 @@ typedef struct
 	//unsigned char *d_16to8table;
 
 	int			lightmap_textures;
+	int			reflectmap_textures;	/* baked RT reflection atlas pages */
 
 	int			currentTMU;
 	int			currentTextures[MAX_TEXTURE_UNITS];

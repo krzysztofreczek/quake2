@@ -30,7 +30,7 @@ static msurface_t	*r_alpha_surfaces;
 #define LIGHTMAP_BYTES 4
 #define	BLOCK_WIDTH		128
 #define	BLOCK_HEIGHT	128
-#define	MAX_LIGHTMAPS	128
+/* MAX_LIGHTMAPS is defined in gl_local.h */
 
 int		c_visible_lightmaps;
 int		c_visible_textures;

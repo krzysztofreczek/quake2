@@ -116,6 +116,12 @@ typedef struct msurface_s
 	int			rt_dirty;
 	int			rt_baked;		/* surface fully processed once */
 
+	/* Baked reflection atlas layer (RGB floats, same luxel grid) */
+	float		*rt_reflect;
+	int			rt_reflect_size;
+	int			rt_reflect_dirty;
+	int			rt_reflect_baked;
+
 	// Vic's awesome decals
 	int				fragmentframe;
 } msurface_t;

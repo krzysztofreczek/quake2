@@ -6,8 +6,11 @@
  *
  * rt_mode:
  *   0 = lightmaps   — raster world + progressive RT luxel bake
- *   1 = raytracing  — hybrid raster + soft RT shadows + reflection overlay
+ *   1 = raytracing  — hybrid raster + soft RT shadows + baked reflect layer
  *   2 = path trace  — fullscreen path-tracer blit
+ *
+ * rt_reflect > 0 bakes a second atlas layer (env along normals) for all
+ * opaque surfaces and draws it additively. rt_reflect 0 disables it.
  *
  * Console:
  *   r_raytrace 1     enable (default on)
@@ -119,6 +122,7 @@ static int			rt_num_ents;
 static int			rt_lm_cursor;
 static int			rt_lm_surf_cursor;
 static int			rt_lm_algo;
+static int			rt_lm_fullpass_done;	/* 0 until every bakeable luxel surface is done once */
 
 static vec3_t	rt_prev_org;
 static vec3_t	rt_prev_fwd;
@@ -1644,7 +1648,19 @@ static void RT_FreeSurfaceCaches(void)
 			s->rt_dirty = 0;
 			s->rt_baked = 0;
 		}
+		if (s->rt_reflect) {
+			Z_Free(s->rt_reflect);
+			s->rt_reflect = NULL;
+			s->rt_reflect_size = 0;
+			s->rt_reflect_dirty = 0;
+			s->rt_reflect_baked = 0;
+		}
 	}
+}
+
+static qboolean RT_ReflectEnabled(void)
+{
+	return (rt_reflect && rt_reflect->value >= 0.01f) ? true : false;
 }
 
 static qboolean RT_EnsureSurfCache(msurface_t *surf, int size)
@@ -1676,6 +1692,24 @@ static qboolean RT_EnsureSurfCache(msurface_t *surf, int size)
 	} else {
 		memset(surf->rt_light, 0, size * 3 * sizeof(float));
 	}
+	return true;
+}
+
+static qboolean RT_EnsureReflectCache(msurface_t *surf, int size)
+{
+	if (surf->rt_reflect && surf->rt_reflect_size == size)
+		return true;
+	if (surf->rt_reflect)
+		Z_Free(surf->rt_reflect);
+	surf->rt_reflect = Z_TagMalloc(size * 3 * (int)sizeof(float), TAG_RENDER_IMAGE);
+	if (!surf->rt_reflect) {
+		surf->rt_reflect_size = 0;
+		return false;
+	}
+	surf->rt_reflect_size = size;
+	surf->rt_reflect_dirty = 0;
+	surf->rt_reflect_baked = 0;
+	memset(surf->rt_reflect, 0, size * 3 * sizeof(float));
 	return true;
 }
 
@@ -1937,6 +1971,73 @@ static void RT_ShadeLuxel(msurface_t *surf, int s, int t, vec3_t lighting)
 }
 
 /*
+ * Stable env reflection for one luxel: trace along the surface normal
+ * (view-independent) and shade whatever is seen. Floors get a bit more
+ * strength than ceilings; walls still receive a visible bounce.
+ */
+static void RT_ShadeReflectLuxel(msurface_t *surf, int s, int t, vec3_t out)
+{
+	vec3_t pos, normal, color, albedo, lm;
+	rt_hit_t hit;
+	float gain, up, strength, emitScale;
+
+	VectorClear(out);
+	if (!RT_ReflectEnabled())
+		return;
+
+	RT_LuxelOrigin(surf, s, t, pos);
+	RT_SurfNormal(surf, normal);
+
+	gain = rt_reflect->value;
+	if (gain > 1.0f)
+		gain = 1.0f;
+	up = normal[2];
+	if (surf->flags & SURF_PLANEBACK)
+		up = -up;
+	if (up > 0.2f)
+		strength = gain * (0.35f + 0.45f * up);	/* floors */
+	else if (up < -0.2f)
+		strength = gain * 0.18f;			/* ceilings */
+	else
+		strength = gain * 0.30f;			/* walls */
+	if (strength < 0.01f)
+		return;
+
+	if (!RT_Trace(pos, normal, 0.0f, RT_MAX_DIST, &hit) || hit.sky) {
+		RT_SkyColor(normal, color);
+	} else if (hit.is_entity && hit.ent) {
+		VectorScale(hit.ent->albedo, 0.55f, color);
+	} else if (hit.surf && hit.surf->texinfo) {
+		RT_SampleTexture(hit.surf, hit.pos, albedo);
+		if (hit.surf->rt_light && hit.surf->rt_baked && hit.surf->rt_light_size > 0) {
+			/* Prefer already-baked RT light when available */
+			RT_SampleLightmap(hit.surf, hit.pos, lm);
+		} else {
+			RT_SampleLightmap(hit.surf, hit.pos, lm);
+		}
+		color[0] = albedo[0] * lm[0];
+		color[1] = albedo[1] * lm[1];
+		color[2] = albedo[2] * lm[2];
+		if (hit.surf->texinfo->flags & SURF_LIGHT) {
+			emitScale = hit.surf->texinfo->value * 0.008f;
+			if (emitScale < 1.0f)
+				emitScale = 1.0f;
+			color[0] += albedo[0] * emitScale * 0.35f;
+			color[1] += albedo[1] * emitScale * 0.35f;
+			color[2] += albedo[2] * emitScale * 0.35f;
+		}
+	} else {
+		VectorSet(color, 0.08f, 0.08f, 0.09f);
+	}
+
+	out[0] = color[0] * strength;
+	out[1] = color[1] * strength;
+	out[2] = color[2] * strength;
+}
+
+static qboolean RT_SurfNeedsBake(const msurface_t *surf);
+
+/*
  * Upload through the same TMU/path the world renderer uses (unit 1).
  * Leaving rt_dirty set also lets DrawWorld rebuild if this misses.
  */
@@ -1987,6 +2088,104 @@ static void RT_UploadDirtyLightmaps(void)
 		Com_Printf("rt lm uploaded %i surfaces\n", uploaded);
 }
 
+static byte rt_reflect_page_inited[MAX_LIGHTMAPS];
+
+static void RT_ResetReflectAtlasPages(void)
+{
+	memset(rt_reflect_page_inited, 0, sizeof(rt_reflect_page_inited));
+}
+
+static void RT_EnsureReflectAtlasPage(int page)
+{
+	unsigned black[128 * 128];
+
+	if (page < 0 || page >= MAX_LIGHTMAPS)
+		return;
+	if (!gl_state.reflectmap_textures)
+		gl_state.reflectmap_textures = TEXNUM_REFLECTMAPS;
+	if (rt_reflect_page_inited[page])
+		return;
+
+	memset(black, 0, sizeof(black));
+	GL_Bind(gl_state.reflectmap_textures + page);
+	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 128, 128, 0,
+		GL_RGBA, GL_UNSIGNED_BYTE, black);
+	rt_reflect_page_inited[page] = 1;
+}
+
+static void RT_UploadDirtyReflectmaps(void)
+{
+	int i;
+	unsigned temp[128 * 128];
+	int uploaded = 0;
+
+	if (!RT_ReflectEnabled() || !r_worldmodel || !gl_state.lightmap_textures)
+		return;
+	if (!gl_state.reflectmap_textures)
+		gl_state.reflectmap_textures = TEXNUM_REFLECTMAPS;
+
+	for (i = 0; i < r_worldmodel->numsurfaces; i++) {
+		msurface_t *surf = r_worldmodel->surfaces + i;
+		int smax, tmax, s, t, size;
+		const float *src;
+		unsigned *dst;
+
+		if (!surf->rt_reflect_dirty || !surf->rt_reflect || !surf->rt_reflect_baked)
+			continue;
+		if (!RT_SurfNeedsBake(surf))
+			continue;
+
+		smax = (surf->extents[0] >> 4) + 1;
+		tmax = (surf->extents[1] >> 4) + 1;
+		size = smax * tmax;
+		if (smax < 1 || tmax < 1 || size > (int)(sizeof(temp) / 4))
+			continue;
+		if (surf->rt_reflect_size != size)
+			continue;
+
+		RT_EnsureReflectAtlasPage(surf->lightmaptexturenum);
+
+		src = surf->rt_reflect;
+		dst = temp;
+		for (t = 0; t < tmax; t++) {
+			for (s = 0; s < smax; s++, src += 3, dst++) {
+				int r, g, b, a;
+				float m;
+
+				r = (int)(src[0] * (255.0f / 128.0f));
+				g = (int)(src[1] * (255.0f / 128.0f));
+				b = (int)(src[2] * (255.0f / 128.0f));
+				if (r < 0) r = 0; if (r > 255) r = 255;
+				if (g < 0) g = 0; if (g > 255) g = 255;
+				if (b < 0) b = 0; if (b > 255) b = 255;
+				m = src[0];
+				if (src[1] > m) m = src[1];
+				if (src[2] > m) m = src[2];
+				a = (int)(m * (255.0f / 96.0f));
+				if (a < 0) a = 0;
+				if (a > 255) a = 255;
+				*dst = (unsigned)r | ((unsigned)g << 8) | ((unsigned)b << 16) | ((unsigned)a << 24);
+			}
+		}
+
+		GL_Bind(gl_state.reflectmap_textures + surf->lightmaptexturenum);
+		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		qglTexSubImage2D(GL_TEXTURE_2D, 0,
+			surf->light_s, surf->light_t,
+			smax, tmax,
+			GL_RGBA, GL_UNSIGNED_BYTE, temp);
+
+		surf->rt_reflect_dirty = 0;
+		uploaded++;
+	}
+
+	if (uploaded && r_speeds->integer)
+		Com_Printf("rt reflect uploaded %i surfaces\n", uploaded);
+}
+
 static qboolean RT_SurfNearEntity(const msurface_t *surf)
 {
 	vec3_t center;
@@ -2014,12 +2213,17 @@ static void RT_BakeWholeSurface(msurface_t *surf)
 	int smax, tmax, size, s, t;
 	vec3_t sample;
 	float *slot;
+	qboolean do_reflect;
 
 	smax = (surf->extents[0] >> 4) + 1;
 	tmax = (surf->extents[1] >> 4) + 1;
 	size = smax * tmax;
 	if (size < 1 || !RT_EnsureSurfCache(surf, size))
 		return;
+
+	do_reflect = RT_ReflectEnabled();
+	if (do_reflect && !RT_EnsureReflectCache(surf, size))
+		do_reflect = false;
 
 	for (t = 0; t < tmax; t++) {
 		for (s = 0; s < smax; s++) {
@@ -2028,10 +2232,45 @@ static void RT_BakeWholeSurface(msurface_t *surf)
 			slot[0] = sample[0];
 			slot[1] = sample[1];
 			slot[2] = sample[2];
+
+			if (do_reflect) {
+				RT_ShadeReflectLuxel(surf, s, t, sample);
+				slot = surf->rt_reflect + (t * smax + s) * 3;
+				slot[0] = sample[0];
+				slot[1] = sample[1];
+				slot[2] = sample[2];
+			}
 		}
 	}
 	surf->rt_baked = 1;
 	surf->rt_dirty = 1;
+	if (do_reflect) {
+		surf->rt_reflect_baked = 1;
+		surf->rt_reflect_dirty = 1;
+	} else {
+		surf->rt_reflect_baked = 0;
+		surf->rt_reflect_dirty = 0;
+	}
+}
+
+static qboolean RT_SurfNeedsBake(const msurface_t *surf)
+{
+	if (!surf || !surf->samples || !surf->texinfo || !surf->polys)
+		return false;
+	if (surf->texinfo->flags & (SURF_SKY | SURF_WARP | SURF_TRANS33 | SURF_TRANS66 | SURF_NODRAW))
+		return false;
+	return true;
+}
+
+static qboolean RT_SurfBakeIncomplete(const msurface_t *surf)
+{
+	if (!RT_SurfNeedsBake(surf))
+		return false;
+	if (!surf->rt_baked)
+		return true;
+	if (RT_ReflectEnabled() && !surf->rt_reflect_baked)
+		return true;
+	return false;
 }
 
 static void RT_InvalidateLightmapBakes(void)
@@ -2044,15 +2283,37 @@ static void RT_InvalidateLightmapBakes(void)
 		msurface_t *s = r_worldmodel->surfaces + i;
 		s->rt_baked = 0;
 		s->rt_dirty = 0;
+		s->rt_reflect_baked = 0;
+		s->rt_reflect_dirty = 0;
 	}
 	rt_lm_surf_cursor = 0;
 	rt_lm_cursor = 0;
+	rt_lm_fullpass_done = 0;
+}
+
+static void RT_InvalidateReflectBakes(void)
+{
+	int i;
+
+	if (!r_worldmodel)
+		return;
+	for (i = 0; i < r_worldmodel->numsurfaces; i++) {
+		msurface_t *s = r_worldmodel->surfaces + i;
+		s->rt_reflect_baked = 0;
+		s->rt_reflect_dirty = 0;
+		/* Force surface through bake loop again for reflect pass */
+		if (RT_SurfNeedsBake(s))
+			s->rt_baked = 0;
+	}
+	rt_lm_surf_cursor = 0;
+	rt_lm_fullpass_done = 0;
 }
 
 static void RT_UpdateLightmaps(void)
 {
-	int i, budget, scale, processed, baked_surfs, guard;
+	int i, budget, scale, processed, baked_surfs, guard, pending;
 	const int ALGO = 8; /* brighter sky spill into lightmaps */
+	static float prev_reflect = -1.0f;
 
 	if (!r_worldmodel)
 		return;
@@ -2063,16 +2324,35 @@ static void RT_UpdateLightmaps(void)
 		RT_RunLog("raytracer: rebaking lightmaps (algo %i, bright sky)\n", ALGO);
 	}
 
+	/* Turning reflections on/off or changing strength rebakes the layer */
+	{
+		float cur = RT_ReflectEnabled() ? rt_reflect->value : 0.0f;
+		if (prev_reflect < 0.0f) {
+			prev_reflect = cur;
+		} else if (fabsf(cur - prev_reflect) > 0.01f) {
+			if (cur >= 0.01f)
+				RT_InvalidateReflectBakes();
+			prev_reflect = cur;
+			RT_RunLog("raytracer: reflect layer %s (%.2f)\n",
+				cur >= 0.01f ? "enabled" : "disabled", cur);
+		}
+	}
+
 	if (rt_light_world != r_worldmodel)
 		RT_CollectLights();
 
 	scale = rt_scale ? rt_scale->integer : 4;
 	if (scale < 1) scale = 1;
 	if (scale > 8) scale = 8;
-	/* Aggressive nearby budget so the courtyard settles in seconds */
+	/* Aggressive nearby budget so the courtyard settles in seconds.
+	 * First full pass uses a larger budget so loading can finish the map. */
 	budget = 64 + (8 - scale) * 20;
 	if (budget < 48) budget = 48;
 	if (budget > 200) budget = 200;
+	if (!rt_lm_fullpass_done) {
+		budget *= 3;
+		if (budget > 600) budget = 600;
+	}
 
 	processed = 0;
 	baked_surfs = 0;
@@ -2089,18 +2369,15 @@ static void RT_UpdateLightmaps(void)
 		surf = r_worldmodel->surfaces + rt_lm_surf_cursor;
 		rt_lm_surf_cursor++;
 
-		if (!surf->samples || !surf->texinfo || !surf->polys)
+		if (!RT_SurfBakeIncomplete(surf))
 			continue;
-		if (surf->texinfo->flags & (SURF_SKY | SURF_WARP | SURF_TRANS33 | SURF_TRANS66 | SURF_NODRAW))
-			continue;
-		if (surf->rt_baked)
-			continue; /* bake once — stable */
 
 		RT_PolyStats(surf, center, &area);
 		VectorSubtract(center, r_origin, delta);
 		dist = VectorLength(delta);
-		/* Prefer near/visible; still allow farther so the map fills in */
-		if (dist > 2200.0f && surf->visframe < r_framecount - 2)
+		/* First pass must cover the whole map so loading can wait on it.
+		 * After that, prefer near/visible surfaces for incremental updates. */
+		if (rt_lm_fullpass_done && dist > 2200.0f && surf->visframe < r_framecount - 2)
 			continue;
 
 		smax = (surf->extents[0] >> 4) + 1;
@@ -2113,21 +2390,42 @@ static void RT_UpdateLightmaps(void)
 	}
 
 	RT_UploadDirtyLightmaps();
+	RT_UploadDirtyReflectmaps();
+
+	pending = 0;
+	for (i = 0; i < r_worldmodel->numsurfaces; i++) {
+		if (RT_SurfBakeIncomplete(r_worldmodel->surfaces + i))
+			pending++;
+	}
+	if (!pending)
+		rt_lm_fullpass_done = 1;
 
 	{
 		static int report_ms;
 		int now = Sys_Milliseconds();
 		if (r_speeds->integer || ((rt_log && rt_log->integer) && now - report_ms > 2000)) {
-			int baked = 0;
-			for (i = 0; i < r_worldmodel->numsurfaces; i++)
-				if (r_worldmodel->surfaces[i].rt_baked)
-					baked++;
-			RT_RunLog("rt lm: CPU  baked %i/%i  frame %i  skyportals %i  scale %i\n",
-				baked, r_worldmodel->numsurfaces, baked_surfs, rt_num_skylights,
+			int baked = r_worldmodel->numsurfaces - pending;
+			RT_RunLog("rt lm: CPU  baked %i/%i  frame %i  pending %i  reflect=%i  skyportals %i  scale %i\n",
+				baked, r_worldmodel->numsurfaces, baked_surfs, pending,
+				RT_ReflectEnabled() ? 1 : 0, rt_num_skylights,
 				rt_scale ? rt_scale->integer : 0);
 			report_ms = now;
 		}
 	}
+}
+
+qboolean R_RayLightmapsPending(void)
+{
+	int i;
+
+	if (!R_RayLightmapMode() || !r_worldmodel)
+		return false;
+
+	for (i = 0; i < r_worldmodel->numsurfaces; i++) {
+		if (RT_SurfBakeIncomplete(r_worldmodel->surfaces + i))
+			return true;
+	}
+	return false;
 }
 
 void R_RayApplySurfaceLight(const msurface_t *surf, float *blocklights, int size)
@@ -2285,150 +2583,90 @@ static void RT_SetupViewRays(void)
 	RT_EnsureBuffers(rt_w, rt_h);
 }
 
-static void RT_DrawReflectQuad(void)
+/*
+ * Additive second pass: diffuse albedo × baked reflection atlas.
+ * Uses the same luxel UVs as lightmaps. Fully skipped when rt_reflect is 0.
+ */
+void R_RayDrawReflectLayer(void)
 {
-	int i, n = rt_w * rt_h;
-	float exposure = rt_exposure->value;
-	float blend = 0.35f;
-	static vec3_t prev_org;
-	static vec3_t prev_fwd;
-	static int refl_init = 1;
-	vec3_t delta;
-	float moved, rot;
-
-	if (exposure < 0.1f)
-		exposure = 0.1f;
-	if (!rt_refl_pixels || !rt_accum_buf)
-		return;
-
-	VectorSubtract(r_origin, prev_org, delta);
-	moved = VectorLength(delta);
-	rot = 1.0f - DotProduct(viewAxis[0], prev_fwd);
-	if (refl_init || moved > 6.0f || rot > 0.015f)
-		blend = 1.0f;
-	else if (moved > 1.0f || rot > 0.002f)
-		blend = 0.55f;
-	refl_init = 0;
-	VectorCopy(r_origin, prev_org);
-	VectorCopy(viewAxis[0], prev_fwd);
-
-	for (i = 0; i < n; i++) {
-		float r = rt_frame_buf[i * 3 + 0];
-		float g = rt_frame_buf[i * 3 + 1];
-		float b = rt_frame_buf[i * 3 + 2];
-		float a = rt_zeye ? rt_zeye[i] : 0.0f;
-		float ar, ag, ab;
-		int ir, ig, ib, ia;
-
-		ar = rt_accum_buf[i * 3 + 0] = rt_accum_buf[i * 3 + 0] * (1.0f - blend) + r * blend;
-		ag = rt_accum_buf[i * 3 + 1] = rt_accum_buf[i * 3 + 1] * (1.0f - blend) + g * blend;
-		ab = rt_accum_buf[i * 3 + 2] = rt_accum_buf[i * 3 + 2] * (1.0f - blend) + b * blend;
-
-		r = ar * exposure;
-		g = ag * exposure;
-		b = ab * exposure;
-		if (r > 1.0f) r = 1.0f - 0.35f / r;
-		if (g > 1.0f) g = 1.0f - 0.35f / g;
-		if (b > 1.0f) b = 1.0f - 0.35f / b;
-		if (a < 0.0f) a = 0.0f;
-		if (a > 1.0f) a = 1.0f;
-		/* Soften alpha so sparse glossy hits don't sparkle */
-		a *= blend < 1.0f ? 0.75f : 0.55f;
-		ir = (int)(r * 255.0f); clamp(ir, 0, 255);
-		ig = (int)(g * 255.0f); clamp(ig, 0, 255);
-		ib = (int)(b * 255.0f); clamp(ib, 0, 255);
-		ia = (int)(a * 255.0f); clamp(ia, 0, 255);
-		rt_refl_pixels[i * 4 + 0] = (byte)ir;
-		rt_refl_pixels[i * 4 + 1] = (byte)ig;
-		rt_refl_pixels[i * 4 + 2] = (byte)ib;
-		rt_refl_pixels[i * 4 + 3] = (byte)ia;
-	}
-
-	if (!rt_refl_tex_ready) {
-		qglGenTextures(1, &rt_refl_texnum);
-		rt_refl_tex_ready = true;
-	}
-
-	GL_EnableMultitexture(false);
-	GL_Bind(rt_refl_texnum);
-	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
-	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
-	qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, rt_w, rt_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rt_refl_pixels);
-
-	qglMatrixMode(GL_PROJECTION);
-	qglPushMatrix();
-	qglLoadIdentity();
-	qglOrtho(0, r_newrefdef.width, r_newrefdef.height, 0, -99999, 99999);
-	qglMatrixMode(GL_MODELVIEW);
-	qglPushMatrix();
-	qglLoadIdentity();
-
-	qglDisable(GL_DEPTH_TEST);
-	qglDisable(GL_CULL_FACE);
-	qglDisable(GL_ALPHA_TEST);
-	qglEnable(GL_BLEND);
-	/* Alpha blend, not additive — additive made floor sparkle */
-	qglBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-	qglEnable(GL_TEXTURE_2D);
-	GL_TexEnv(GL_MODULATE);
-	qglColor4f(1, 1, 1, 1);
-
-	qglBegin(GL_QUADS);
-	qglTexCoord2f(0, 0);
-	qglVertex2i(0, 0);
-	qglTexCoord2f(1, 0);
-	qglVertex2i(r_newrefdef.width, 0);
-	qglTexCoord2f(1, 1);
-	qglVertex2i(r_newrefdef.width, r_newrefdef.height);
-	qglTexCoord2f(0, 1);
-	qglVertex2i(0, r_newrefdef.height);
-	qglEnd();
-
-	qglBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-	qglDisable(GL_BLEND);
-	qglEnable(GL_DEPTH_TEST);
-	qglEnable(GL_CULL_FACE);
-
-	qglMatrixMode(GL_PROJECTION);
-	qglPopMatrix();
-	qglMatrixMode(GL_MODELVIEW);
-	qglPopMatrix();
-}
-
-void R_RayPostFrame(void)
-{
-	float gain;
+	int i;
 	static int report_ms;
 
 	if (!R_RayLightmapMode() || R_RayPathMode())
 		return;
-
-	/*
-	 * Hybrid raytracing = same stable lightmaps + cheap glossy/water
-	 * reflections (no fullscreen path overlay — that was too slow).
-	 * Lightmaps mode only reflects when rt_reflect is cranked up.
-	 */
-	if (rt_mode && rt_mode->integer == 1)
-		gain = (rt_reflect && rt_reflect->value > 0.05f) ? rt_reflect->value : 0.35f;
-	else
-		gain = (rt_reflect) ? rt_reflect->value : 0.0f;
-	if (gain < 0.15f)
+	if (!RT_ReflectEnabled() || !r_worldmodel || !gl_state.reflectmap_textures)
+		return;
+	if (!qglMTexCoord2fSGIS)
 		return;
 
-	RT_SetupViewRays();
-	RT_RunWorkers(1);
-	RT_DrawReflectQuad();
+	qglDepthMask(GL_FALSE);
+	qglDepthFunc(GL_EQUAL);
+	qglEnable(GL_BLEND);
+	qglBlendFunc(GL_SRC_ALPHA, GL_ONE);
+	qglDisable(GL_ALPHA_TEST);
+
+	GL_EnableMultitexture(true);
+	GL_SelectTexture(0);
+	GL_TexEnv(GL_MODULATE);
+	GL_SelectTexture(1);
+	GL_TexEnv(GL_MODULATE);
+	qglColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+
+	for (i = 0; i < r_worldmodel->numsurfaces; i++) {
+		msurface_t *surf = r_worldmodel->surfaces + i;
+		image_t *image;
+		glpoly_t *p;
+		float *v;
+		int n, j;
+
+		if (surf->visframe != r_framecount)
+			continue;
+		if (!surf->rt_reflect_baked || !surf->rt_reflect || !surf->polys)
+			continue;
+		if (!RT_SurfNeedsBake(surf))
+			continue;
+
+		image = surf->texinfo->image;
+		if (!image)
+			continue;
+
+		GL_MBind(0, image->texnum);
+		GL_MBind(1, gl_state.reflectmap_textures + surf->lightmaptexturenum);
+
+		p = surf->polys;
+		n = p->numverts;
+		v = p->verts[0];
+		qglBegin(GL_POLYGON);
+		for (j = 0; j < n; j++, v += VERTEXSIZE) {
+			qglMTexCoord2fSGIS(QGL_TEXTURE0, v[3], v[4]);
+			qglMTexCoord2fSGIS(QGL_TEXTURE1, v[5], v[6]);
+			qglVertex3fv(v);
+		}
+		qglEnd();
+	}
+
+	GL_SelectTexture(0);
+	GL_EnableMultitexture(false);
+	qglBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	qglDisable(GL_BLEND);
+	qglDepthFunc(GL_LEQUAL);
+	qglDepthMask(GL_TRUE);
+	qglColor4fv(colorWhite);
 
 	{
 		int now = Sys_Milliseconds();
 		if ((rt_log && rt_log->integer) && now - report_ms > 2000) {
-			RT_RunLog("rt hybrid: reflect overlay  %ix%i  gain %.2f\n",
-				rt_w, rt_h, gain);
+			RT_RunLog("rt reflect: baked atlas pass  gain %.2f\n",
+				rt_reflect ? rt_reflect->value : 0.0f);
 			report_ms = now;
 		}
 	}
+}
+
+void R_RayPostFrame(void)
+{
+	/* Replaces the old noisy screen-space glossy overlay */
+	R_RayDrawReflectLayer();
 }
 
 static qboolean RT_PathTraceFrame(void)
@@ -2527,9 +2765,12 @@ static void RT_ForceStockLightmaps(void)
 			continue;
 		s->rt_baked = 0;
 		s->rt_dirty = 1; /* force one rebuild from BSP samples */
+		s->rt_reflect_baked = 0;
+		s->rt_reflect_dirty = 0;
 		s->cached_light[0] = -999.0f;
 	}
 	rt_lm_algo = 0;
+	rt_lm_fullpass_done = 0;
 }
 
 qboolean R_RayTraceFrame(void)
@@ -2575,6 +2816,8 @@ qboolean R_RayTraceFrame(void)
 		rt_lm_cursor = 0;
 		rt_lm_surf_cursor = 0;
 		rt_lm_algo = 0;
+		rt_lm_fullpass_done = 0;
+		RT_ResetReflectAtlasPages();
 #ifdef __APPLE__
 		RT_GPU_InvalidateWorld();
 #endif
@@ -2608,7 +2851,7 @@ void R_RayInit(void)
 	rt_exposure = Cvar_Get("rt_exposure", "2.6", CVAR_ARCHIVE);
 	rt_lightscale = Cvar_Get("rt_lightscale", "1.35", CVAR_ARCHIVE);
 	rt_skylight = Cvar_Get("rt_skylight", "2.4", CVAR_ARCHIVE);
-	rt_reflect = Cvar_Get("rt_reflect", "0", CVAR_ARCHIVE);
+	rt_reflect = Cvar_Get("rt_reflect", "0.25", CVAR_ARCHIVE);
 	rt_threads = Cvar_Get("rt_threads", "0", CVAR_ARCHIVE);
 	rt_weapons = Cvar_Get("rt_weapons", "1", CVAR_ARCHIVE);
 	rt_dump = Cvar_Get("rt_dump", "0", 0);
@@ -2626,6 +2869,7 @@ void R_RayInit(void)
 	rt_first_frame = 1;
 	rt_lm_cursor = 0;
 	rt_lm_surf_cursor = 0;
+	rt_lm_fullpass_done = 0;
 	rt_runlog_frame = 0;
 #ifdef __APPLE__
 	if (rt_gpu->integer) {
