@@ -3462,11 +3462,10 @@ qboolean R_DynLightFrame(void)
 	/* After R_PushDlights, before R_DrawWorld — fixture pools on crushed bake */
 	DL_PushEmitDlights();
 
-	/* R_DrawWorld normally owns currententity; R_LightPoint needs it. */
+	/* World entity at origin 0 — SoftDlights subtracts currententity->origin */
 	{
 		static entity_t dl_worldent;
 		memset(&dl_worldent, 0, sizeof(dl_worldent));
-		VectorCopy(r_newrefdef.vieworg, dl_worldent.origin);
 		currententity = &dl_worldent;
 	}
 
@@ -3532,8 +3531,8 @@ static void DL_PushEmitDlights(void)
 		int placed = 0;
 		VectorSubtract(L->center, r_origin, d);
 		dist = VectorLength(d);
-		/* 2× prior fixture activation distance */
-		if (dist < 1.0f || dist > 19200.0f)
+		/* How far from the player a fixture may be selected / switched on */
+		if (dist < 1.0f || dist > 38400.0f)
 			continue;
 		VectorScale(d, 1.0f / dist, d);
 		facing = DotProduct(d, viewAxis[0]);
@@ -3584,8 +3583,8 @@ void R_DynLightPoint(const vec3_t p, vec3_t color)
 	float add, mod;
 
 	/*
-	 * Match wall lighting: black base + only realtime dlights.
-	 * Replaces stock BSP sample so enemies/items vanish in the dark.
+	 * Spherical fallback (weapons / no floor hit). Prefer R_DynLightPointOnSurf
+	 * for world props so lighting matches the luxel under them.
 	 */
 	if (!R_DynLightActive())
 		return;
@@ -3608,7 +3607,6 @@ void R_DynLightPoint(const vec3_t p, vec3_t color)
 		add = dl->intensity - (float)Distance(p, dl->origin);
 		if (add <= 0.0f)
 			continue;
-		/* Soft bell similar to SoftDlights (not flat linear skirt) */
 		{
 			float t = 1.0f - add / dl->intensity;
 			float g = expf(-4.5f * t * t);
@@ -3616,6 +3614,113 @@ void R_DynLightPoint(const vec3_t p, vec3_t color)
 		}
 		VectorMA(color, add, dl->color, color);
 	}
+	mod = gl_modulate ? gl_modulate->value : 1.0f;
+	VectorScale(color, mod, color);
+}
+
+/*
+ * Same Gaussian SoftDlights contribution the floor luxel gets — so a barrel
+ * on a black floor goes black instead of staying lit by spherical wall fixtures.
+ */
+void R_DynLightPointOnSurf(const msurface_t *surf, int ds, int dt, vec3_t color)
+{
+	int lnum, smax, tmax, luxel, sd, td;
+	float fdist, frad, fminlight, g, peak, tnorm, mod, fs, ft;
+	vec3_t impact, local, dlorigin;
+	dlight_t *dl;
+	mtexinfo_t *tex;
+	const float *base;
+
+	if (!R_DynLightActive())
+		return;
+	if (!r_worldmodel || dl_light_world != r_worldmodel)
+		return;
+	if (!surf || !surf->plane || !surf->texinfo)
+		return;
+	/* Weapon and world props share this path */
+	if (currententity && (currententity->flags & RF_WEAPONMODEL)) {
+		if (!dl_weapon_light || !dl_weapon_light->integer)
+			return;
+	} else if (!dl_entity_light || !dl_entity_light->integer) {
+		return;
+	}
+
+	VectorClear(color);
+
+	smax = (surf->extents[0] >> 4) + 1;
+	tmax = (surf->extents[1] >> 4) + 1;
+	luxel = (dt >> 4) * smax + (ds >> 4);
+	if (luxel < 0 || luxel >= smax * tmax)
+		return;
+
+	/* Black bake base (usually zero) — same units SoftDlights writes into blocklights */
+	if (surf->dl_baked && surf->dl_light && surf->dl_light_size == smax * tmax) {
+		base = surf->dl_light + luxel * 3;
+		color[0] = base[0] * ONEDIV255;
+		color[1] = base[1] * ONEDIV255;
+		color[2] = base[2] * ONEDIV255;
+	}
+
+	/*
+	 * Match the marks BuildLightMap/SoftDlights use: stock marks with
+	 * r_framecount+1, so the live frame sees last frame's bits (== r_framecount).
+	 */
+	if (surf->dlightframe == r_framecount) {
+		tex = surf->texinfo;
+		fs = (float)((ds >> 4) << 4);
+		ft = (float)((dt >> 4) << 4);
+
+		for (lnum = 0; lnum < r_newrefdef.num_dlights; lnum++) {
+			if (!(surf->dlightbits & (1 << lnum)))
+				continue;
+
+			dl = &r_newrefdef.dlights[lnum];
+			frad = dl->intensity;
+			/* World surface — light in world space (not entity-local) */
+			VectorCopy(dl->origin, dlorigin);
+
+			if (surf->plane->type < 3)
+				fdist = dlorigin[surf->plane->type] - surf->plane->dist;
+			else
+				fdist = DotProduct(dlorigin, surf->plane->normal) - surf->plane->dist;
+
+			frad -= (float)fabs(fdist);
+			if (frad < 1.0f)
+				continue;
+			fminlight = frad;
+
+			if (surf->plane->type < 3) {
+				VectorCopy(dlorigin, impact);
+				impact[surf->plane->type] -= fdist;
+			} else {
+				VectorMA(dlorigin, -fdist, surf->plane->normal, impact);
+			}
+
+			local[0] = DotProduct(impact, tex->vecs[0]) + tex->vecs[0][3] - surf->texturemins[0];
+			local[1] = DotProduct(impact, tex->vecs[1]) + tex->vecs[1][3] - surf->texturemins[1];
+
+			sd = Q_ftol(local[0] - fs);
+			if (sd < 0)
+				sd = -sd;
+			td = Q_ftol(local[1] - ft);
+			if (td < 0)
+				td = -td;
+			if (sd > td)
+				fdist = (float)(sd + (td >> 1));
+			else
+				fdist = (float)(td + (sd >> 1));
+			if (fdist >= fminlight)
+				continue;
+
+			tnorm = fdist / frad;
+			g = expf(-4.5f * tnorm * tnorm);
+			peak = frad * 1.55f * g * ONEDIV255;
+			color[0] += peak * dl->color[0];
+			color[1] += peak * dl->color[1];
+			color[2] += peak * dl->color[2];
+		}
+	}
+
 	mod = gl_modulate ? gl_modulate->value : 1.0f;
 	VectorScale(color, mod, color);
 }
