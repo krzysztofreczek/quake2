@@ -394,7 +394,8 @@ static void GL_SetShadeLight(void)
 
 		}
 
-		if ( currententity->flags & RF_MINLIGHT )
+		/* Dynlight black-base: no forced floor — hide in dark like walls */
+		if ( (currententity->flags & RF_MINLIGHT) && !R_DynLightActive() )
 		{
 			for (i = 0; i < 3; i++) {
 				if (shadelight[i] > 0.1f)
@@ -405,15 +406,18 @@ static void GL_SetShadeLight(void)
 		}
 
 		if ( currententity->flags & RF_GLOW )
-		{	// bonus items will pulse with time
+		{	// bonus items will pulse with time (skip when black — stay invisible)
 			float	scale, min;
 
-			scale = 0.1f * (float)sin(r_newrefdef.time*7);
-			for (i=0 ; i<3 ; i++) {
-				min = shadelight[i] * 0.8f;
-				shadelight[i] += scale;
-				if (shadelight[i] < min)
-					shadelight[i] = min;
+			if (!R_DynLightActive() ||
+				(shadelight[0] + shadelight[1] + shadelight[2]) > 0.02f) {
+				scale = 0.1f * (float)sin(r_newrefdef.time*7);
+				for (i=0 ; i<3 ; i++) {
+					min = shadelight[i] * 0.8f;
+					shadelight[i] += scale;
+					if (shadelight[i] < min)
+						shadelight[i] = min;
+				}
 			}
 		}
 	}
