@@ -326,6 +326,10 @@ void R_LightPoint (const vec3_t p, vec3_t color)
 
 	VectorScale(color, gl_modulate->value, color);
 
+	/* Match world daylight bake for entities / weapons when enabled */
+	if (R_DynLightActive())
+		R_DynLightPoint(p, color);
+
 	if (usingmodifiedlightmaps)
 	{
 		float max = (color[0] + color[1] + color[2]) / 3;
@@ -699,13 +703,13 @@ void R_BuildLightMap (const msurface_t *surf, byte *dest, int stride)
 		}
 	}
 
-	/* Raytraced lightmap cache blends over baked styles */
-	if (R_RayLightmapMode())
-		R_RayApplySurfaceLight(surf, s_blocklights, size);
+	/* Dynamic lightmap bake blends over baked styles */
+	if (R_DynLightActive())
+		R_DynLightApplySurface(surf, s_blocklights, size);
 
 // add all the dynamic lights
 	if (surf->dlightframe == r_framecount) {
-		if (!R_RayLightmapMode() || !R_RaySoftDlights(surf, s_blocklights))
+		if (!R_DynLightActive() || !R_DynLightSoftDlights(surf, s_blocklights))
 			R_AddDynamicLights (surf);
 	}
 

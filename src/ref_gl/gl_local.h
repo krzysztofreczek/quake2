@@ -121,7 +121,7 @@ typedef struct image_s
 
 	int		flags;
 	struct image_s	*hashNext;
-	byte	*pixels;					// RGB8 CPU copy for the raytracer
+	byte	*pixels;					// RGB8 CPU copy for sky sampling / baker
 } image_t;
 
 #define MAX_TEXTURE_UNITS	2
@@ -366,17 +366,17 @@ void	R_BeginFrame( float camera_separation );
 void	R_SwapBuffers( int );
 void	R_CinematicSetPalette ( const unsigned char *palette);
 
-void		R_RayInit(void);
-void		R_RayShutdown(void);
-qboolean	R_RayTraceActive(void);
-qboolean	R_RayTraceFrame(void);
-void		R_RayPostFrame(void);
-void		R_RayDrawReflectLayer(void);
-qboolean	R_RayLightmapMode(void);
-qboolean	R_RayLightmapsPending(void);
-qboolean	R_RayPathMode(void);
-void		R_RayApplySurfaceLight(const msurface_t *surf, float *blocklights, int size);
-qboolean	R_RaySoftDlights(const msurface_t *surf, float *blocklights);
+void		R_DynLightInit(void);
+void		R_DynLightShutdown(void);
+qboolean	R_DynLightEnabled(void);
+qboolean	R_DynLightActive(void);
+qboolean	R_DynLightFrame(void);
+void		R_DynLightPostFrame(void);
+void		R_DynLightDrawReflect(void);
+qboolean	R_DynLightPending(void);
+void		R_DynLightApplySurface(const msurface_t *surf, float *blocklights, int size);
+qboolean	R_DynLightSoftDlights(const msurface_t *surf, float *blocklights);
+void		R_DynLightPoint(const vec3_t p, vec3_t color);
 void		R_SampleSkyColor(const vec3_t dir, vec3_t out);
 
 void	Draw_GetPalette (void);
@@ -477,7 +477,7 @@ typedef struct
 	//unsigned char *d_16to8table;
 
 	int			lightmap_textures;
-	int			reflectmap_textures;	/* baked RT reflection atlas pages */
+	int			reflectmap_textures;	/* baked reflection atlas pages */
 
 	int			currentTMU;
 	int			currentTextures[MAX_TEXTURE_UNITS];

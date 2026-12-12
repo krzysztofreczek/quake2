@@ -176,7 +176,7 @@ void R_AddDecal	(vec3_t origin, vec3_t dir, float red, float green, float blue, 
 
 void R_AddStain (const vec3_t org, int color, float size); //Stainmaps
 
-qboolean	R_RayLightmapsPending(void);
+qboolean	R_DynLightPending(void);
 #else
 #define R_AddStain(a,b,c)
 #endif

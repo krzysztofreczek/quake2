@@ -1032,27 +1032,25 @@ static void R_RenderView (refdef_t *fd)
 
 	R_MarkLeaves();	// done here so we know if we're in water
 
-	if (R_RayTraceFrame()) {
-		/* world replaced by path tracer (rt_mode 2) */
-	} else {
-		R_DrawWorld();
+	/* Progressive lightmap bake (never replaces raster world) */
+	R_DynLightFrame();
 
-		R_AddDecals(); //Decals
+	R_DrawWorld();
 
-		R_DrawEntitiesOnList();
-		
-		R_RenderDlights();
+	R_AddDecals(); //Decals
 
-		GL_InitArrays();
+	R_DrawEntitiesOnList();
+	
+	R_RenderDlights();
 
-		if (r_newrefdef.num_particles)
-			R_DrawParticles();
+	GL_InitArrays();
 
-		R_DrawAlphaSurfaces();
+	if (r_newrefdef.num_particles)
+		R_DrawParticles();
 
-		/* lightmap mode: glossy/water reflection overlay (sees entities) */
-		R_RayPostFrame();
-	}
+	R_DrawAlphaSurfaces();
+
+	R_DynLightPostFrame();
 
 //	R_PolyBlend();
 
@@ -1492,7 +1490,7 @@ static void GL_Register( void )
 	OnChangeCustomWidth(r_customwidth, r_customwidth->resetString);
 	OnChangeCustomHeight(r_customheight, r_customheight->resetString);
 
-	R_RayInit();
+	R_DynLightInit();
 
 	if( gl_scale->value < 1.0f )
 		Cvar_Set( "gl_scale", "1.0" );
@@ -2061,7 +2059,7 @@ R_Shutdown
 */
 void R_Shutdown (void)
 {	
-	R_RayShutdown();
+	R_DynLightShutdown();
 	R_ShutdownModels();
 
 	GL_ShutdownImages();

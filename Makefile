@@ -130,7 +130,7 @@ QUAKE2_OBJS = \
 	src/ref_gl/gl_light.o \
 	src/ref_gl/gl_mesh.o \
 	src/ref_gl/gl_model.o \
-	src/ref_gl/gl_ray.o \
+	src/ref_gl/gl_dynlight.o \
 	src/ref_gl/gl_rmain.o \
 	src/ref_gl/gl_rmisc.o \
 	src/ref_gl/gl_rsurf.o \
@@ -162,14 +162,14 @@ QUAKE2_OBJS = \
 	src/ui/ui_newoptions.o \
 	src/ui/ui_playerconfig.o \
 	src/ui/ui_quit.o \
-	src/ui/ui_raytrace.o \
+	src/ui/ui_dynlight.o \
 	src/ui/ui_startserver.o \
 	src/ui/ui_video.o
 
 ifeq ($(PLATFORM),darwin)
-QUAKE2_OBJS += src/ref_gl/gl_ray_gpu.o
+QUAKE2_OBJS += src/ref_gl/gl_dynlight_gpu.o
 
-src/ref_gl/gl_ray_gpu.o : src/ref_gl/gl_ray_gpu.mm src/ref_gl/gl_ray_gpu.h src/ref_gl/gl_local.h
+src/ref_gl/gl_dynlight_gpu.o : src/ref_gl/gl_dynlight_gpu.mm src/ref_gl/gl_dynlight_gpu.h src/ref_gl/gl_local.h
 	@mkdir -p $(shell dirname $@)
 	@echo " [OBJCXX] $(shell basename $@)"
 	@$(CXX) $(OBJCXXFLAGS) -o $@ -c $<

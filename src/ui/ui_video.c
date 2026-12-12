@@ -66,7 +66,7 @@ static menuslider_s		s_brightness_slider;
 static menulist_s  		s_fs_box;
 static menulist_s  		s_stipple_box;
 static menulist_s  		s_finish_box;
-static menuaction_s		s_raytrace_action;
+static menuaction_s		s_dynlight_action;
 static menuaction_s		s_defaults_action;
 static menuaction_s		s_apply_action;
 
@@ -93,9 +93,9 @@ static void BrightnessCallback( void *s )
 #endif
 }
 
-static void RaytraceMenu( void *unused )
+static void DynLightMenu( void *unused )
 {
-	M_Menu_Raytrace_f();
+	M_Menu_DynLight_f();
 }
 
 static void ResetDefaults( void *unused )
@@ -298,12 +298,12 @@ void VID_MenuInit( void )
 	s_fs_box.itemnames = yesno_names;
 	s_fs_box.curvalue = vid_fullscreen->integer;
 
-	s_raytrace_action.generic.type = MTYPE_ACTION;
-	s_raytrace_action.generic.name = "raytracing...";
-	s_raytrace_action.generic.x    = 0;
-	s_raytrace_action.generic.y    = 90;
-	s_raytrace_action.generic.callback = RaytraceMenu;
-	s_raytrace_action.generic.statusbar = "Path tracer quality, lighting, and performance";
+	s_dynlight_action.generic.type = MTYPE_ACTION;
+	s_dynlight_action.generic.name = "dynamic lighting...";
+	s_dynlight_action.generic.x    = 0;
+	s_dynlight_action.generic.y    = 90;
+	s_dynlight_action.generic.callback = DynLightMenu;
+	s_dynlight_action.generic.statusbar = "Daylight bake, reflections, entity lighting and shadows";
 
 	s_defaults_action.generic.type = MTYPE_ACTION;
 	s_defaults_action.generic.name = "reset to defaults";
@@ -357,7 +357,7 @@ void VID_MenuInit( void )
 	Menu_AddItem( &s_video_menu, ( void * ) &s_fs_box );
 	Menu_AddItem( &s_video_menu, ( void * ) &s_tq_slider );
 	Menu_AddItem( &s_video_menu, ( void * ) &s_finish_box );
-	Menu_AddItem( &s_video_menu, ( void * ) &s_raytrace_action );
+	Menu_AddItem( &s_video_menu, ( void * ) &s_dynlight_action );
 #endif
 
 	Menu_AddItem( &s_video_menu, ( void * ) &s_defaults_action );
