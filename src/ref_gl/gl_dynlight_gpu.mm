@@ -9,18 +9,18 @@
 
 extern "C" {
 #include "gl_local.h"
-#include "gl_ray_gpu.h"
+#include "gl_dynlight_gpu.h"
 }
 
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
-#define RTG_MAX_TRIS		200000
-#define RTG_MAX_NODES		400000
-#define RTG_MAX_LIGHTS		384
-#define RTG_LEAF_TRIS		4
-#define RTG_MAX_DIST		16384.0f
+#define DLG_MAX_TRIS		200000
+#define DLG_MAX_NODES		400000
+#define DLG_MAX_LIGHTS		384
+#define DLG_LEAF_TRIS		4
+#define DLG_MAX_DIST		16384.0f
 
 typedef struct {
 	float	v0[4];
@@ -28,7 +28,7 @@ typedef struct {
 	float	v2[4];
 	float	n[4];		/* xyz + flags (sky=1, light=2) */
 	float	albedo[4];	/* rgb + emit scale */
-} rtg_tri_t;
+} dlg_tri_t;
 
 typedef struct {
 	float	bmin[4];
@@ -37,12 +37,12 @@ typedef struct {
 	int		right;		/* child index, or first tri */
 	int		count;		/* leaf triangle count */
 	int		pad;
-} rtg_node_t;
+} dlg_node_t;
 
 typedef struct {
 	float	center[4];
 	float	emit[4];	/* rgb + area */
-} rtg_light_t;
+} dlg_light_t;
 
 typedef struct {
 	float	origin[4];
@@ -57,36 +57,36 @@ typedef struct {
 	int		numNodes, numTris;
 	float	modulate;
 	int		spp;
-} rtg_uniforms_t;
+} dlg_uniforms_t;
 
-static id<MTLDevice>			rtg_device;
-static id<MTLCommandQueue>		rtg_queue;
-static id<MTLLibrary>			rtg_lib;
-static id<MTLComputePipelineState> rtg_pipe_path;
-static id<MTLComputePipelineState> rtg_pipe_luxel;
-static id<MTLBuffer>			rtg_triBuf;
-static id<MTLBuffer>			rtg_nodeBuf;
-static id<MTLBuffer>			rtg_lightBuf;
-static id<MTLBuffer>			rtg_outBuf;
-static id<MTLBuffer>			rtg_zBuf;
-static id<MTLBuffer>			rtg_uniformBuf;
-static id<MTLBuffer>			rtg_luxelInBuf;
-static id<MTLBuffer>			rtg_luxelOutBuf;
+static id<MTLDevice>			dlg_device;
+static id<MTLCommandQueue>		dlg_queue;
+static id<MTLLibrary>			dlg_lib;
+static id<MTLComputePipelineState> dlg_pipe_path;
+static id<MTLComputePipelineState> dlg_pipe_luxel;
+static id<MTLBuffer>			dlg_triBuf;
+static id<MTLBuffer>			dlg_nodeBuf;
+static id<MTLBuffer>			dlg_lightBuf;
+static id<MTLBuffer>			dlg_outBuf;
+static id<MTLBuffer>			dlg_zBuf;
+static id<MTLBuffer>			dlg_uniformBuf;
+static id<MTLBuffer>			dlg_luxelInBuf;
+static id<MTLBuffer>			dlg_luxelOutBuf;
 
-static rtg_tri_t	*rtg_tris;
-static rtg_node_t	*rtg_nodes;
-static int			rtg_num_tris;
-static int			rtg_num_nodes;
-static rtg_light_t	rtg_lights[RTG_MAX_LIGHTS];
-static int			rtg_num_lights;
-static const void	*rtg_world_key;
-static qboolean		rtg_ready;
-static size_t		rtg_out_cap;
-static size_t		rtg_luxel_cap;
+static dlg_tri_t	*dlg_tris;
+static dlg_node_t	*dlg_nodes;
+static int			dlg_num_tris;
+static int			dlg_num_nodes;
+static dlg_light_t	dlg_lights[DLG_MAX_LIGHTS];
+static int			dlg_num_lights;
+static const void	*dlg_world_key;
+static qboolean		dlg_ready;
+static size_t		dlg_out_cap;
+static size_t		dlg_luxel_cap;
 
 /* ---- embedded Metal Shading Language ---------------------------------- */
 
-static NSString *RTG_ShaderSource(void)
+static NSString *DLG_ShaderSource(void)
 {
 	return @R"MSL(
 #include <metal_stdlib>
@@ -459,7 +459,7 @@ kernel void bake_luxels(
 
 /* ---- BVH build -------------------------------------------------------- */
 
-static void RTG_TriBounds(const rtg_tri_t *t, float bmin[3], float bmax[3])
+static void DLG_TriBounds(const dlg_tri_t *t, float bmin[3], float bmax[3])
 {
 	int i;
 	for (i = 0; i < 3; i++) {
@@ -472,7 +472,7 @@ static void RTG_TriBounds(const rtg_tri_t *t, float bmin[3], float bmax[3])
 	}
 }
 
-static void RTG_Expand(float bmin[3], float bmax[3], const float p[3])
+static void DLG_Expand(float bmin[3], float bmax[3], const float p[3])
 {
 	int i;
 	for (i = 0; i < 3; i++) {
@@ -481,30 +481,30 @@ static void RTG_Expand(float bmin[3], float bmax[3], const float p[3])
 	}
 }
 
-static int RTG_BuildNode(int *order, int start, int count)
+static int DLG_BuildNode(int *order, int start, int count)
 {
-	int node = rtg_num_nodes++;
-	rtg_node_t *n;
+	int node = dlg_num_nodes++;
+	dlg_node_t *n;
 	float bmin[3], bmax[3];
 	int i, axis, mid;
 	float extent[3];
 
-	if (rtg_num_nodes > RTG_MAX_NODES)
+	if (dlg_num_nodes > DLG_MAX_NODES)
 		return 0;
 
-	n = &rtg_nodes[node];
+	n = &dlg_nodes[node];
 	bmin[0] = bmin[1] = bmin[2] = 1e30f;
 	bmax[0] = bmax[1] = bmax[2] = -1e30f;
 	for (i = 0; i < count; i++) {
 		float tbmin[3], tbmax[3];
-		RTG_TriBounds(&rtg_tris[order[start + i]], tbmin, tbmax);
-		RTG_Expand(bmin, bmax, tbmin);
-		RTG_Expand(bmin, bmax, tbmax);
+		DLG_TriBounds(&dlg_tris[order[start + i]], tbmin, tbmax);
+		DLG_Expand(bmin, bmax, tbmin);
+		DLG_Expand(bmin, bmax, tbmax);
 	}
 	n->bmin[0] = bmin[0]; n->bmin[1] = bmin[1]; n->bmin[2] = bmin[2]; n->bmin[3] = 0;
 	n->bmax[0] = bmax[0]; n->bmax[1] = bmax[1]; n->bmax[2] = bmax[2]; n->bmax[3] = 0;
 
-	if (count <= RTG_LEAF_TRIS) {
+	if (count <= DLG_LEAF_TRIS) {
 		/* pack leaf tris contiguously by swapping into place via order */
 		n->left = -1;
 		n->right = order[start]; /* will fix after compact - store start in order space */
@@ -532,7 +532,7 @@ static int RTG_BuildNode(int *order, int start, int count)
 		float pivot = 0.5f * (bmin[axis] + bmax[axis]);
 		while (left <= right) {
 			float c, tbmin[3], tbmax[3];
-			RTG_TriBounds(&rtg_tris[order[left]], tbmin, tbmax);
+			DLG_TriBounds(&dlg_tris[order[left]], tbmin, tbmax);
 			c = 0.5f * (tbmin[axis] + tbmax[axis]);
 			if (c < pivot)
 				left++;
@@ -548,29 +548,29 @@ static int RTG_BuildNode(int *order, int start, int count)
 		if (mid >= count) mid = count - 1;
 	}
 
-	n->left = RTG_BuildNode(order, start, mid);
-	n->right = RTG_BuildNode(order, start + mid, count - mid);
+	n->left = DLG_BuildNode(order, start, mid);
+	n->right = DLG_BuildNode(order, start + mid, count - mid);
 	n->count = 0;
 	return node;
 }
 
-static qboolean RTG_CompactLeaves(int *order)
+static qboolean DLG_CompactLeaves(int *order)
 {
 	/* Rebuild triangle array so each leaf references a contiguous block. */
-	rtg_tri_t *packed;
+	dlg_tri_t *packed;
 	int *newFirst;
 	int i, npacked = 0;
 
-	packed = (rtg_tri_t *)malloc(sizeof(rtg_tri_t) * (size_t)rtg_num_tris);
-	newFirst = (int *)malloc(sizeof(int) * (size_t)rtg_num_nodes);
+	packed = (dlg_tri_t *)malloc(sizeof(dlg_tri_t) * (size_t)dlg_num_tris);
+	newFirst = (int *)malloc(sizeof(int) * (size_t)dlg_num_nodes);
 	if (!packed || !newFirst) {
 		free(packed);
 		free(newFirst);
 		return false;
 	}
 
-	for (i = 0; i < rtg_num_nodes; i++) {
-		rtg_node_t *n = &rtg_nodes[i];
+	for (i = 0; i < dlg_num_nodes; i++) {
+		dlg_node_t *n = &dlg_nodes[i];
 		if (n->left >= 0)
 			continue;
 		{
@@ -579,25 +579,25 @@ static qboolean RTG_CompactLeaves(int *order)
 			int j;
 			newFirst[i] = npacked;
 			for (j = 0; j < count; j++)
-				packed[npacked++] = rtg_tris[order[start + j]];
+				packed[npacked++] = dlg_tris[order[start + j]];
 			n->right = newFirst[i];
 		}
 	}
-	memcpy(rtg_tris, packed, sizeof(rtg_tri_t) * (size_t)npacked);
-	rtg_num_tris = npacked;
+	memcpy(dlg_tris, packed, sizeof(dlg_tri_t) * (size_t)npacked);
+	dlg_num_tris = npacked;
 	free(packed);
 	free(newFirst);
 	return true;
 }
 
-static void RTG_CollectLights(void)
+static void DLG_CollectLights(void)
 {
 	int i;
 
-	rtg_num_lights = 0;
+	dlg_num_lights = 0;
 	if (!r_worldmodel)
 		return;
-	for (i = 0; i < r_worldmodel->numsurfaces && rtg_num_lights < RTG_MAX_LIGHTS; i++) {
+	for (i = 0; i < r_worldmodel->numsurfaces && dlg_num_lights < DLG_MAX_LIGHTS; i++) {
 		msurface_t *s = r_worldmodel->surfaces + i;
 		glpoly_t *poly;
 		float area = 0.0f;
@@ -643,19 +643,19 @@ static void RTG_CollectLights(void)
 				emit[0] = emit[1] = emit[2] = scale;
 			}
 		}
-		rtg_lights[rtg_num_lights].center[0] = center[0];
-		rtg_lights[rtg_num_lights].center[1] = center[1];
-		rtg_lights[rtg_num_lights].center[2] = center[2];
-		rtg_lights[rtg_num_lights].center[3] = 0;
-		rtg_lights[rtg_num_lights].emit[0] = emit[0];
-		rtg_lights[rtg_num_lights].emit[1] = emit[1];
-		rtg_lights[rtg_num_lights].emit[2] = emit[2];
-		rtg_lights[rtg_num_lights].emit[3] = area;
-		rtg_num_lights++;
+		dlg_lights[dlg_num_lights].center[0] = center[0];
+		dlg_lights[dlg_num_lights].center[1] = center[1];
+		dlg_lights[dlg_num_lights].center[2] = center[2];
+		dlg_lights[dlg_num_lights].center[3] = 0;
+		dlg_lights[dlg_num_lights].emit[0] = emit[0];
+		dlg_lights[dlg_num_lights].emit[1] = emit[1];
+		dlg_lights[dlg_num_lights].emit[2] = emit[2];
+		dlg_lights[dlg_num_lights].emit[3] = area;
+		dlg_num_lights++;
 	}
 }
 
-static void RTG_AddSurfaceTris(msurface_t *surf)
+static void DLG_AddSurfaceTris(msurface_t *surf)
 {
 	glpoly_t *poly = surf->polys;
 	const float *v0;
@@ -700,11 +700,11 @@ static void RTG_AddSurfaceTris(msurface_t *surf)
 
 	v0 = poly->verts[0];
 	nv = poly->numverts;
-	for (i = 1; i + 1 < nv && rtg_num_tris < RTG_MAX_TRIS; i++) {
+	for (i = 1; i + 1 < nv && dlg_num_tris < DLG_MAX_TRIS; i++) {
 		const float *a = v0;
 		const float *b = v0 + i * VERTEXSIZE;
 		const float *c = v0 + (i + 1) * VERTEXSIZE;
-		rtg_tri_t *t = &rtg_tris[rtg_num_tris++];
+		dlg_tri_t *t = &dlg_tris[dlg_num_tris++];
 		t->v0[0] = a[0]; t->v0[1] = a[1]; t->v0[2] = a[2]; t->v0[3] = 0;
 		t->v1[0] = b[0]; t->v1[1] = b[1]; t->v1[2] = b[2]; t->v1[3] = 0;
 		t->v2[0] = c[0]; t->v2[1] = c[1]; t->v2[2] = c[2]; t->v2[3] = 0;
@@ -713,63 +713,63 @@ static void RTG_AddSurfaceTris(msurface_t *surf)
 	}
 }
 
-static qboolean RTG_BuildWorld(void)
+static qboolean DLG_BuildWorld(void)
 {
 	int i, *order;
 
 	if (!r_worldmodel)
 		return false;
 
-	if (!rtg_tris)
-		rtg_tris = (rtg_tri_t *)malloc(sizeof(rtg_tri_t) * RTG_MAX_TRIS);
-	if (!rtg_nodes)
-		rtg_nodes = (rtg_node_t *)malloc(sizeof(rtg_node_t) * RTG_MAX_NODES);
-	if (!rtg_tris || !rtg_nodes)
+	if (!dlg_tris)
+		dlg_tris = (dlg_tri_t *)malloc(sizeof(dlg_tri_t) * DLG_MAX_TRIS);
+	if (!dlg_nodes)
+		dlg_nodes = (dlg_node_t *)malloc(sizeof(dlg_node_t) * DLG_MAX_NODES);
+	if (!dlg_tris || !dlg_nodes)
 		return false;
 
-	rtg_num_tris = 0;
-	rtg_num_nodes = 0;
+	dlg_num_tris = 0;
+	dlg_num_nodes = 0;
 	for (i = 0; i < r_worldmodel->numsurfaces; i++)
-		RTG_AddSurfaceTris(r_worldmodel->surfaces + i);
+		DLG_AddSurfaceTris(r_worldmodel->surfaces + i);
 
-	if (rtg_num_tris < 1)
+	if (dlg_num_tris < 1)
 		return false;
 
-	order = (int *)malloc(sizeof(int) * (size_t)rtg_num_tris);
+	order = (int *)malloc(sizeof(int) * (size_t)dlg_num_tris);
 	if (!order)
 		return false;
-	for (i = 0; i < rtg_num_tris; i++)
+	for (i = 0; i < dlg_num_tris; i++)
 		order[i] = i;
 
-	RTG_BuildNode(order, 0, rtg_num_tris);
-	if (!RTG_CompactLeaves(order)) {
+	DLG_BuildNode(order, 0, dlg_num_tris);
+	if (!DLG_CompactLeaves(order)) {
 		free(order);
 		return false;
 	}
 	free(order);
 
-	RTG_CollectLights();
+	DLG_CollectLights();
 
 	/* Upload GPU buffers */
-	rtg_triBuf = [rtg_device newBufferWithBytes:rtg_tris
-										length:sizeof(rtg_tri_t) * (size_t)rtg_num_tris
+	dlg_triBuf = [dlg_device newBufferWithBytes:dlg_tris
+										length:sizeof(dlg_tri_t) * (size_t)dlg_num_tris
 									   options:MTLResourceStorageModeShared];
-	rtg_nodeBuf = [rtg_device newBufferWithBytes:rtg_nodes
-										 length:sizeof(rtg_node_t) * (size_t)rtg_num_nodes
+	dlg_nodeBuf = [dlg_device newBufferWithBytes:dlg_nodes
+										 length:sizeof(dlg_node_t) * (size_t)dlg_num_nodes
 										options:MTLResourceStorageModeShared];
-	rtg_lightBuf = [rtg_device newBufferWithBytes:rtg_lights
-										  length:sizeof(rtg_light_t) * (size_t)(rtg_num_lights > 0 ? rtg_num_lights : 1)
+	dlg_lightBuf = [dlg_device newBufferWithBytes:dlg_lights
+										  length:sizeof(dlg_light_t) * (size_t)(dlg_num_lights > 0 ? dlg_num_lights : 1)
 										 options:MTLResourceStorageModeShared];
-	if (!rtg_triBuf || !rtg_nodeBuf || !rtg_lightBuf)
+	if (!dlg_triBuf || !dlg_nodeBuf || !dlg_lightBuf)
 		return false;
 
-	rtg_world_key = r_worldmodel;
-	Com_Printf("raytracer: GPU BVH %i tris, %i nodes, %i lights\n",
-		rtg_num_tris, rtg_num_nodes, rtg_num_lights);
+	dlg_world_key = r_worldmodel;
+	Com_Printf("dynlight: GPU BVH %i tris, %i nodes, %i lights\n",
+		dlg_num_tris, dlg_num_nodes, dlg_num_lights);
 	return true;
 }
 
-static void RTG_FillSkyUniforms(rtg_uniforms_t *u)
+static void DLG_FillSkyUniforms(dlg_uniforms_t *u)
 {
 	vec3_t up = {0, 0, 1}, sun = {0.52f, 0.28f, 0.81f}, sky;
 	float len;
@@ -789,127 +789,127 @@ static void RTG_FillSkyUniforms(rtg_uniforms_t *u)
 
 /* ---- public API ------------------------------------------------------- */
 
-extern "C" qboolean RT_GPU_Init(void)
+extern "C" qboolean DL_GPU_Init(void)
 {
 	NSError *err = nil;
 	id<MTLFunction> fPath, fLuxel;
 
-	rtg_ready = false;
-	rtg_device = MTLCreateSystemDefaultDevice();
-	if (!rtg_device) {
-		Com_Printf("raytracer: no Metal device\n");
+	dlg_ready = false;
+	dlg_device = MTLCreateSystemDefaultDevice();
+	if (!dlg_device) {
+		Com_Printf("dynlight: no Metal device\n");
 		return false;
 	}
-	rtg_queue = [rtg_device newCommandQueue];
-	if (!rtg_queue)
+	dlg_queue = [dlg_device newCommandQueue];
+	if (!dlg_queue)
 		return false;
 
-	rtg_lib = [rtg_device newLibraryWithSource:RTG_ShaderSource() options:nil error:&err];
-	if (!rtg_lib) {
-		Com_Printf("raytracer: Metal library failed: %s\n",
+	dlg_lib = [dlg_device newLibraryWithSource:DLG_ShaderSource() options:nil error:&err];
+	if (!dlg_lib) {
+		Com_Printf("dynlight: Metal library failed: %s\n",
 			err ? [[err localizedDescription] UTF8String] : "?");
 		return false;
 	}
-	fPath = [rtg_lib newFunctionWithName:@"path_trace"];
-	fLuxel = [rtg_lib newFunctionWithName:@"bake_luxels"];
+	fPath = [dlg_lib newFunctionWithName:@"path_trace"];
+	fLuxel = [dlg_lib newFunctionWithName:@"bake_luxels"];
 	if (!fPath || !fLuxel)
 		return false;
-	rtg_pipe_path = [rtg_device newComputePipelineStateWithFunction:fPath error:&err];
-	rtg_pipe_luxel = [rtg_device newComputePipelineStateWithFunction:fLuxel error:&err];
-	if (!rtg_pipe_path || !rtg_pipe_luxel) {
-		Com_Printf("raytracer: Metal PSO failed: %s\n",
+	dlg_pipe_path = [dlg_device newComputePipelineStateWithFunction:fPath error:&err];
+	dlg_pipe_luxel = [dlg_device newComputePipelineStateWithFunction:fLuxel error:&err];
+	if (!dlg_pipe_path || !dlg_pipe_luxel) {
+		Com_Printf("dynlight: Metal PSO failed: %s\n",
 			err ? [[err localizedDescription] UTF8String] : "?");
 		return false;
 	}
-	rtg_uniformBuf = [rtg_device newBufferWithLength:sizeof(rtg_uniforms_t)
+	dlg_uniformBuf = [dlg_device newBufferWithLength:sizeof(dlg_uniforms_t)
 											 options:MTLResourceStorageModeShared];
-	if (!rtg_uniformBuf)
+	if (!dlg_uniformBuf)
 		return false;
 
-	rtg_ready = true;
-	Com_Printf("raytracer: Metal GPU path tracer ready (%s)\n",
-		[[rtg_device name] UTF8String]);
+	dlg_ready = true;
+	Com_Printf("dynlight: Metal luxel baker ready (%s)\n",
+		[[dlg_device name] UTF8String]);
 	return true;
 }
 
-extern "C" void RT_GPU_Shutdown(void)
+extern "C" void DL_GPU_Shutdown(void)
 {
-	rtg_triBuf = nil;
-	rtg_nodeBuf = nil;
-	rtg_lightBuf = nil;
-	rtg_outBuf = nil;
-	rtg_zBuf = nil;
-	rtg_uniformBuf = nil;
-	rtg_luxelInBuf = nil;
-	rtg_luxelOutBuf = nil;
-	rtg_pipe_path = nil;
-	rtg_pipe_luxel = nil;
-	rtg_lib = nil;
-	rtg_queue = nil;
-	rtg_device = nil;
-	free(rtg_tris); rtg_tris = NULL;
-	free(rtg_nodes); rtg_nodes = NULL;
-	rtg_num_tris = rtg_num_nodes = 0;
-	rtg_world_key = NULL;
-	rtg_ready = false;
-	rtg_out_cap = rtg_luxel_cap = 0;
+	dlg_triBuf = nil;
+	dlg_nodeBuf = nil;
+	dlg_lightBuf = nil;
+	dlg_outBuf = nil;
+	dlg_zBuf = nil;
+	dlg_uniformBuf = nil;
+	dlg_luxelInBuf = nil;
+	dlg_luxelOutBuf = nil;
+	dlg_pipe_path = nil;
+	dlg_pipe_luxel = nil;
+	dlg_lib = nil;
+	dlg_queue = nil;
+	dlg_device = nil;
+	free(dlg_tris); dlg_tris = NULL;
+	free(dlg_nodes); dlg_nodes = NULL;
+	dlg_num_tris = dlg_num_nodes = 0;
+	dlg_world_key = NULL;
+	dlg_ready = false;
+	dlg_out_cap = dlg_luxel_cap = 0;
 }
 
-extern "C" qboolean RT_GPU_Active(void)
+extern "C" qboolean DL_GPU_Active(void)
 {
-	return rtg_ready;
+	return dlg_ready;
 }
 
-extern "C" void RT_GPU_InvalidateWorld(void)
+extern "C" void DL_GPU_InvalidateWorld(void)
 {
-	rtg_world_key = NULL;
-	rtg_triBuf = nil;
-	rtg_nodeBuf = nil;
-	rtg_lightBuf = nil;
-	rtg_num_tris = 0;
-	rtg_num_nodes = 0;
+	dlg_world_key = NULL;
+	dlg_triBuf = nil;
+	dlg_nodeBuf = nil;
+	dlg_lightBuf = nil;
+	dlg_num_tris = 0;
+	dlg_num_nodes = 0;
 }
 
-extern "C" qboolean RT_GPU_EnsureWorld(void)
+extern "C" qboolean DL_GPU_EnsureWorld(void)
 {
-	if (!rtg_ready)
+	if (!dlg_ready)
 		return false;
-	if (rtg_world_key == r_worldmodel && rtg_triBuf && rtg_nodeBuf)
+	if (dlg_world_key == r_worldmodel && dlg_triBuf && dlg_nodeBuf)
 		return true;
-	return RTG_BuildWorld();
+	return DLG_BuildWorld();
 }
 
-extern "C" qboolean RT_GPU_PathTrace(int w, int h, float tanx, float tany,
+extern "C" qboolean DL_GPU_PathTrace(int w, int h, float tanx, float tany,
 	const float origin[3], const float forward[3], const float left[3], const float up[3],
 	float skylight, float lightscale, int bounces, int spp, unsigned seed,
 	float *outRGB, float *outZ)
 {
-	rtg_uniforms_t *u;
+	dlg_uniforms_t *u;
 	id<MTLCommandBuffer> cmd;
 	id<MTLComputeCommandEncoder> enc;
 	MTLSize grid, tg;
 	size_t need;
 	NSUInteger tgSize;
 
-	if (!rtg_ready || !outRGB || w < 1 || h < 1)
+	if (!dlg_ready || !outRGB || w < 1 || h < 1)
 		return false;
-	if (!RT_GPU_EnsureWorld())
+	if (!DL_GPU_EnsureWorld())
 		return false;
 
 	need = (size_t)w * (size_t)h * 3 * sizeof(float);
-	if (!rtg_outBuf || rtg_out_cap < need) {
-		rtg_outBuf = [rtg_device newBufferWithLength:need options:MTLResourceStorageModeShared];
-		rtg_zBuf = [rtg_device newBufferWithLength:(size_t)w * h * sizeof(float)
+	if (!dlg_outBuf || dlg_out_cap < need) {
+		dlg_outBuf = [dlg_device newBufferWithLength:need options:MTLResourceStorageModeShared];
+		dlg_zBuf = [dlg_device newBufferWithLength:(size_t)w * h * sizeof(float)
 										   options:MTLResourceStorageModeShared];
-		rtg_out_cap = need;
-		if (!rtg_outBuf || !rtg_zBuf)
+		dlg_out_cap = need;
+		if (!dlg_outBuf || !dlg_zBuf)
 			return false;
 	}
 
 	if (spp < 1) spp = 1;
 	if (spp > 16) spp = 16;
 
-	u = (rtg_uniforms_t *)[rtg_uniformBuf contents];
+	u = (dlg_uniforms_t *)[dlg_uniformBuf contents];
 	memset(u, 0, sizeof(*u));
 	u->origin[0] = origin[0]; u->origin[1] = origin[1]; u->origin[2] = origin[2];
 	u->forward[0] = forward[0]; u->forward[1] = forward[1]; u->forward[2] = forward[2];
@@ -919,25 +919,25 @@ extern "C" qboolean RT_GPU_PathTrace(int w, int h, float tanx, float tany,
 	u->skylight = skylight; u->lightscale = lightscale;
 	u->width = w; u->height = h;
 	u->bounces = bounces > 0 ? 1 : 0;
-	u->numLights = rtg_num_lights;
+	u->numLights = dlg_num_lights;
 	u->seed = seed;
-	u->numNodes = rtg_num_nodes;
-	u->numTris = rtg_num_tris;
+	u->numNodes = dlg_num_nodes;
+	u->numTris = dlg_num_tris;
 	u->modulate = 1.0f;
 	u->spp = spp;
-	RTG_FillSkyUniforms(u);
+	DLG_FillSkyUniforms(u);
 
-	cmd = [rtg_queue commandBuffer];
+	cmd = [dlg_queue commandBuffer];
 	enc = [cmd computeCommandEncoder];
-	[enc setComputePipelineState:rtg_pipe_path];
-	[enc setBuffer:rtg_triBuf offset:0 atIndex:0];
-	[enc setBuffer:rtg_nodeBuf offset:0 atIndex:1];
-	[enc setBuffer:rtg_lightBuf offset:0 atIndex:2];
-	[enc setBuffer:rtg_outBuf offset:0 atIndex:3];
-	[enc setBuffer:rtg_zBuf offset:0 atIndex:4];
-	[enc setBuffer:rtg_uniformBuf offset:0 atIndex:5];
+	[enc setComputePipelineState:dlg_pipe_path];
+	[enc setBuffer:dlg_triBuf offset:0 atIndex:0];
+	[enc setBuffer:dlg_nodeBuf offset:0 atIndex:1];
+	[enc setBuffer:dlg_lightBuf offset:0 atIndex:2];
+	[enc setBuffer:dlg_outBuf offset:0 atIndex:3];
+	[enc setBuffer:dlg_zBuf offset:0 atIndex:4];
+	[enc setBuffer:dlg_uniformBuf offset:0 atIndex:5];
 
-	tgSize = rtg_pipe_path.maxTotalThreadsPerThreadgroup;
+	tgSize = dlg_pipe_path.maxTotalThreadsPerThreadgroup;
 	if (tgSize > 256) tgSize = 256;
 	tg = MTLSizeMake(16, tgSize / 16, 1);
 	if (tg.height < 1) tg.height = 1;
@@ -947,44 +947,44 @@ extern "C" qboolean RT_GPU_PathTrace(int w, int h, float tanx, float tany,
 	[cmd commit];
 	[cmd waitUntilCompleted];
 
-	memcpy(outRGB, [rtg_outBuf contents], need);
+	memcpy(outRGB, [dlg_outBuf contents], need);
 	if (outZ)
-		memcpy(outZ, [rtg_zBuf contents], (size_t)w * h * sizeof(float));
+		memcpy(outZ, [dlg_zBuf contents], (size_t)w * h * sizeof(float));
 	return true;
 }
 
-extern "C" qboolean RT_GPU_BakeLuxels(int count, const float *posNormal,
+extern "C" qboolean DL_GPU_BakeLuxels(int count, const float *posNormal,
 	float skylight, float lightscale, float modulate, int spp, unsigned seed,
 	float *outRGB)
 {
-	rtg_uniforms_t *u;
+	dlg_uniforms_t *u;
 	id<MTLCommandBuffer> cmd;
 	id<MTLComputeCommandEncoder> enc;
 	MTLSize grid, tg;
 	size_t inBytes, outBytes;
 	NSUInteger tgSize;
 
-	if (!rtg_ready || count < 1 || !posNormal || !outRGB)
+	if (!dlg_ready || count < 1 || !posNormal || !outRGB)
 		return false;
-	if (!RT_GPU_EnsureWorld())
+	if (!DL_GPU_EnsureWorld())
 		return false;
 
 	inBytes = (size_t)count * 6 * sizeof(float);
 	outBytes = (size_t)count * 3 * sizeof(float);
-	if (!rtg_luxelInBuf || rtg_luxel_cap < inBytes) {
-		rtg_luxelInBuf = [rtg_device newBufferWithLength:inBytes options:MTLResourceStorageModeShared];
-		rtg_luxelOutBuf = [rtg_device newBufferWithLength:outBytes options:MTLResourceStorageModeShared];
-		rtg_luxel_cap = inBytes;
-		if (!rtg_luxelInBuf || !rtg_luxelOutBuf)
+	if (!dlg_luxelInBuf || dlg_luxel_cap < inBytes) {
+		dlg_luxelInBuf = [dlg_device newBufferWithLength:inBytes options:MTLResourceStorageModeShared];
+		dlg_luxelOutBuf = [dlg_device newBufferWithLength:outBytes options:MTLResourceStorageModeShared];
+		dlg_luxel_cap = inBytes;
+		if (!dlg_luxelInBuf || !dlg_luxelOutBuf)
 			return false;
 	}
 
-	memcpy([rtg_luxelInBuf contents], posNormal, inBytes);
+	memcpy([dlg_luxelInBuf contents], posNormal, inBytes);
 
 	if (spp < 2) spp = 2;
 	if (spp > 16) spp = 16;
 
-	u = (rtg_uniforms_t *)[rtg_uniformBuf contents];
+	u = (dlg_uniforms_t *)[dlg_uniformBuf contents];
 	memset(u, 0, sizeof(*u));
 	u->skylight = skylight;
 	u->lightscale = lightscale;
@@ -992,25 +992,25 @@ extern "C" qboolean RT_GPU_BakeLuxels(int count, const float *posNormal,
 	u->width = count; /* luxel count */
 	u->height = 1;
 	u->bounces = 0;
-	u->numLights = rtg_num_lights;
+	u->numLights = dlg_num_lights;
 	u->seed = seed;
-	u->numNodes = rtg_num_nodes;
-	u->numTris = rtg_num_tris;
+	u->numNodes = dlg_num_nodes;
+	u->numTris = dlg_num_tris;
 	u->spp = spp;
-	RTG_FillSkyUniforms(u);
+	DLG_FillSkyUniforms(u);
 	u->sunDir[0] = 0.52f; u->sunDir[1] = 0.28f; u->sunDir[2] = 0.81f;
 
-	cmd = [rtg_queue commandBuffer];
+	cmd = [dlg_queue commandBuffer];
 	enc = [cmd computeCommandEncoder];
-	[enc setComputePipelineState:rtg_pipe_luxel];
-	[enc setBuffer:rtg_triBuf offset:0 atIndex:0];
-	[enc setBuffer:rtg_nodeBuf offset:0 atIndex:1];
-	[enc setBuffer:rtg_lightBuf offset:0 atIndex:2];
-	[enc setBuffer:rtg_luxelInBuf offset:0 atIndex:3];
-	[enc setBuffer:rtg_luxelOutBuf offset:0 atIndex:4];
-	[enc setBuffer:rtg_uniformBuf offset:0 atIndex:5];
+	[enc setComputePipelineState:dlg_pipe_luxel];
+	[enc setBuffer:dlg_triBuf offset:0 atIndex:0];
+	[enc setBuffer:dlg_nodeBuf offset:0 atIndex:1];
+	[enc setBuffer:dlg_lightBuf offset:0 atIndex:2];
+	[enc setBuffer:dlg_luxelInBuf offset:0 atIndex:3];
+	[enc setBuffer:dlg_luxelOutBuf offset:0 atIndex:4];
+	[enc setBuffer:dlg_uniformBuf offset:0 atIndex:5];
 
-	tgSize = rtg_pipe_luxel.maxTotalThreadsPerThreadgroup;
+	tgSize = dlg_pipe_luxel.maxTotalThreadsPerThreadgroup;
 	if (tgSize > 256) tgSize = 256;
 	tg = MTLSizeMake(tgSize, 1, 1);
 	grid = MTLSizeMake((NSUInteger)count, 1, 1);
@@ -1019,6 +1019,6 @@ extern "C" qboolean RT_GPU_BakeLuxels(int count, const float *posNormal,
 	[cmd commit];
 	[cmd waitUntilCompleted];
 
-	memcpy(outRGB, [rtg_luxelOutBuf contents], outBytes);
+	memcpy(outRGB, [dlg_luxelOutBuf contents], outBytes);
 	return true;
 }

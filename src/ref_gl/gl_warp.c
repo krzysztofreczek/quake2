@@ -476,6 +476,29 @@ void R_DrawSkyBox (void)
 		} else {
 			qglDrawElements( GL_TRIANGLES, 6, GL_UNSIGNED_INT, r_arrays.indices );
 		}
+
+		/*
+		 * Dynlight morning wash: unit1 sky is evening-red. Full-cover cold
+		 * dawn (opaque) so openings don't keep a sunset fringe.
+		 */
+		if (R_DynLightActive()) {
+			qglDisable(GL_TEXTURE_2D);
+			qglEnable(GL_BLEND);
+			qglBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+			qglDepthMask(GL_FALSE);
+			qglColor4f(0.45f, 0.82f, 1.35f, 1.0f);
+			if (gl_state.compiledVertexArray) {
+				qglLockArraysEXT(0, 4);
+				qglDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, r_arrays.indices);
+				qglUnlockArraysEXT();
+			} else {
+				qglDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, r_arrays.indices);
+			}
+			qglDepthMask(GL_TRUE);
+			qglDisable(GL_BLEND);
+			qglEnable(GL_TEXTURE_2D);
+			qglColor4fv(colorWhite);
+		}
 	}
 
 	qglLoadMatrixf(r_WorldViewMatrix);
@@ -527,7 +550,7 @@ void R_SetSky (const char *name, float rotate, vec3_t axis)
 ============
 R_SampleSkyColor
 
-CPU sample of the loaded skybox for the raytracer (red unit1 sky, etc).
+CPU sample of the loaded skybox for the lightmap baker (red unit1 sky, etc).
 ============
 */
 void R_SampleSkyColor (const vec3_t dir, vec3_t out)

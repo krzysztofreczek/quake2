@@ -1444,7 +1444,7 @@ static void SCR_DrawScreenFrame( float separation )
 	SCR_DrawConsole ();
 
 	/* Bake under a black screen so progressive lightmaps stay hidden */
-	if (cls.disable_screen && cl.refresh_prepped && R_RayLightmapsPending()) {
+	if (cls.disable_screen && cl.refresh_prepped && R_DynLightPending()) {
 		Draw_Fill(0, 0, viddef.width, viddef.height, 0);
 		scr_draw_loading = 1;
 	}
@@ -1465,11 +1465,11 @@ text to the screen.
 void SCR_UpdateScreen (void)
 {
 	// if the screen is disabled (loading plaque is up, or vid mode changing)
-	// do nothing at all — except when we are waiting on RT lightmap bake:
+	// do nothing at all — except when we are waiting on dynlight bake:
 	// then render (to advance the bake) but cover with black + loading plaque.
 	if (cls.disable_screen)
 	{
-		if (cl.refresh_prepped && cls.state == ca_active && R_RayLightmapsPending())
+		if (cl.refresh_prepped && cls.state == ca_active && R_DynLightPending())
 		{
 			/* Refresh timeout while baking; black + loading drawn in frame */
 			cls.disable_screen = Sys_Milliseconds();
@@ -1500,9 +1500,9 @@ void SCR_UpdateScreen (void)
 
 	R_EndFrame();
 
-	/* Drop plaque once the first RT lightmap pass is complete */
+	/* Drop plaque once the first dynlight pass is complete */
 	if (cls.disable_screen && cl.refresh_prepped && cls.state == ca_active
 		&& cls.disable_servercount != cl.servercount
-		&& !R_RayLightmapsPending())
+		&& !R_DynLightPending())
 		SCR_EndLoadingPlaque();
 }

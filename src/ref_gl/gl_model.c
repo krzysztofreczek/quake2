@@ -613,14 +613,14 @@ static void Mod_LoadFaces (const lump_t *l)
 		out->dlight_t = 0;
 		out->dlightframe = 0;
 		out->dlightbits = 0;
-		out->rt_light = NULL;
-		out->rt_light_size = 0;
-		out->rt_dirty = 0;
-		out->rt_baked = 0;
-		out->rt_reflect = NULL;
-		out->rt_reflect_size = 0;
-		out->rt_reflect_dirty = 0;
-		out->rt_reflect_baked = 0;
+		out->dl_light = NULL;
+		out->dl_light_size = 0;
+		out->dl_dirty = 0;
+		out->dl_baked = 0;
+		out->dl_reflect = NULL;
+		out->dl_reflect_size = 0;
+		out->dl_reflect_dirty = 0;
+		out->dl_reflect_baked = 0;
 
 		out->visframe = 0;
 

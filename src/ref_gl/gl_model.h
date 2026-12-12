@@ -110,17 +110,17 @@ typedef struct msurface_s
 	byte		*samples;		// [numstyles*surfsize]
 	byte		*stain_samples;		// stainmapping
 
-	/* CPU raytracer lightmap cache (RGB floats, smax*tmax*3) */
-	float		*rt_light;
-	int			rt_light_size;
-	int			rt_dirty;
-	int			rt_baked;		/* surface fully processed once */
+	/* Dynamic lightmap bake cache (RGB floats, smax*tmax*3) */
+	float		*dl_light;
+	int			dl_light_size;
+	int			dl_dirty;
+	int			dl_baked;		/* surface fully processed once */
 
 	/* Baked reflection atlas layer (RGB floats, same luxel grid) */
-	float		*rt_reflect;
-	int			rt_reflect_size;
-	int			rt_reflect_dirty;
-	int			rt_reflect_baked;
+	float		*dl_reflect;
+	int			dl_reflect_size;
+	int			dl_reflect_dirty;
+	int			dl_reflect_baked;
 
 	// Vic's awesome decals
 	int				fragmentframe;

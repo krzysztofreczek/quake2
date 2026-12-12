@@ -559,9 +559,9 @@ void CL_ParseFrame (sizebuf_t *msg, int extrabits)
 		SCR_ClearLagometer();
 		SCR_ClearChatHUD_f();
 
-		/* Hold loading plaque until RT lightmaps finish their first bake */
+		/* Hold loading plaque until dynlight bake finish their first bake */
 		if (cls.disable_servercount != cl.servercount && cl.refresh_prepped
-			&& !R_RayLightmapsPending())
+			&& !R_DynLightPending())
 			SCR_EndLoadingPlaque ();	// get rid of loading plaque
 
 		if(!cl.attractloop) {
