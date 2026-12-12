@@ -339,7 +339,8 @@ void R_LightPoint (const vec3_t p, vec3_t color)
 		color[2] = max + (color[2] - max) * gl_coloredlightmaps->value;
 	}
 
-	if(gl_minlight_entities->value){
+	/* Dynlight black-base: do not force entity minlight (hide in dark) */
+	if (gl_minlight_entities->value && !R_DynLightActive()) {
 		
 		// clamp light to a reasonable minimum
 		float sum = color[0] + color[1] + color[2];

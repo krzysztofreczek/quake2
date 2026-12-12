@@ -2187,10 +2187,8 @@ static void DL_ShadeLuxel(msurface_t *surf, int s, int t, vec3_t lighting)
 	DL_LocalEmitLights(hit.pos, hit.normal, local);
 
 	/*
-	 * Bake = stock day floor only. Sky + fixtures use the same path as
-	 * bullet lights: V_AddLight-style dlights → R_MarkLights →
-	 * R_AddDynamicLights radial (intensity - dist) * color. That is what
-	 * gives soft pools without luxel stair-steps.
+	 * Experiment: almost-black bake. All sculpting comes from realtime
+	 * bullet-style dlights (colored fixtures + huge sun) in PushEmitDlights.
 	 */
 	{
 		(void)gain;
@@ -2198,10 +2196,10 @@ static void DL_ShadeLuxel(msurface_t *surf, int s, int t, vec3_t lighting)
 		(void)scol;
 		(void)sun;
 		(void)up;
-		keep = 0.72f;
-		lighting[0] = baked[0] * keep;
-		lighting[1] = baked[1] * keep;
-		lighting[2] = baked[2] * keep;
+		/* True black base — only realtime dlights sculpt the scene */
+		keep = 0.0f;
+		VectorClear(lighting);
+		(void)baked;
 	}
 
 	/* False-color debug for focus-room experiments */
@@ -2733,7 +2731,7 @@ static void DL_InvalidateReflectBakes(void)
 static void DL_UpdateLightmaps(void)
 {
 	int i, budget, scale, baked_surfs, guard, pending;
-	const int ALGO = 50; /* stock keep bake; sky+fixtures = bullet dlights */
+	const int ALGO = 52; /* black bake; colored fixtures; sun capped for atlas */
 	static float prev_reflect = -1.0f;
 	static float prev_focus = -1.0f;
 	static int prev_debug = -1;
@@ -3060,10 +3058,90 @@ void R_DynLightApplySurface(const msurface_t *surf, float *blocklights, int size
 	}
 }
 
+/*
+ * Gaussian-bell dlights instead of stock linear (frad - dist).
+ * Same MarkLights / dlightbits path as bullets; only the luxel profile changes.
+ */
 qboolean R_DynLightSoftDlights(const msurface_t *surf, float *blocklights)
 {
-	(void)surf; (void)blocklights;
-	return false; /* use stock R_AddDynamicLights */
+	int lnum, s, t, smax, tmax, sd, td;
+	float fdist, frad, fminlight, fsacc, ftacc, g, peak, tnorm;
+	vec3_t impact, local, dlorigin, temp;
+	dlight_t *dl;
+	mtexinfo_t *tex;
+	float *pfBL;
+	qboolean rotated = false;
+
+	if (!surf || !blocklights || !surf->plane || !surf->texinfo || !currententity)
+		return false;
+
+	smax = (surf->extents[0] >> 4) + 1;
+	tmax = (surf->extents[1] >> 4) + 1;
+	tex = surf->texinfo;
+
+	if (currententity->angles[0] || currententity->angles[1] || currententity->angles[2])
+		rotated = true;
+
+	for (lnum = 0; lnum < r_newrefdef.num_dlights; lnum++) {
+		if (!(surf->dlightbits & (1 << lnum)))
+			continue;
+
+		dl = &r_newrefdef.dlights[lnum];
+		frad = dl->intensity;
+		VectorSubtract(dl->origin, currententity->origin, dlorigin);
+		if (rotated) {
+			VectorCopy(dlorigin, temp);
+			dlorigin[0] = DotProduct(temp, currententity->axis[0]);
+			dlorigin[1] = DotProduct(temp, currententity->axis[1]);
+			dlorigin[2] = DotProduct(temp, currententity->axis[2]);
+		}
+
+		if (surf->plane->type < 3)
+			fdist = dlorigin[surf->plane->type] - surf->plane->dist;
+		else
+			fdist = DotProduct(dlorigin, surf->plane->normal) - surf->plane->dist;
+
+		frad -= (float)fabs(fdist);
+		if (frad < 1.0f)
+			continue;
+		fminlight = frad;
+
+		if (surf->plane->type < 3) {
+			VectorCopy(dlorigin, impact);
+			impact[surf->plane->type] -= fdist;
+		} else {
+			VectorMA(dlorigin, -fdist, surf->plane->normal, impact);
+		}
+
+		local[0] = DotProduct(impact, tex->vecs[0]) + tex->vecs[0][3] - surf->texturemins[0];
+		local[1] = DotProduct(impact, tex->vecs[1]) + tex->vecs[1][3] - surf->texturemins[1];
+
+		/* Hot Gaussian core — artificial pools read stronger on walls */
+		peak = frad * 1.55f;
+		pfBL = blocklights;
+		for (t = 0, ftacc = 0; t < tmax; t++, ftacc += 16) {
+			td = (int)(local[1] - ftacc);
+			if (td < 0)
+				td = -td;
+			for (s = 0, fsacc = 0; s < smax; s++, fsacc += 16, pfBL += 3) {
+				sd = Q_ftol(local[0] - fsacc);
+				if (sd < 0)
+					sd = -sd;
+				if (sd > td)
+					fdist = (float)(sd + (td >> 1));
+				else
+					fdist = (float)(td + (sd >> 1));
+				if (fdist >= fminlight)
+					continue;
+				tnorm = fdist / frad;
+				g = expf(-4.5f * tnorm * tnorm);
+				pfBL[0] += peak * g * dl->color[0];
+				pfBL[1] += peak * g * dl->color[1];
+				pfBL[2] += peak * g * dl->color[2];
+			}
+		}
+	}
+	return true;
 }
 
 static int DL_ThreadCount(int limit)
@@ -3427,126 +3505,90 @@ static void DL_PushOneDlight(const vec3_t origin, float intensity,
 static void DL_PushEmitDlights(void)
 {
 	int i, j, added = 0;
-	int best[8];
-	float best_d2[8];
+	int best[20];
+	float best_score[20];
 	int nbest = 0;
-	int skybest[8];
-	float skyd2[8];
-	int nsky = 0;
+	vec3_t sunDir, sunOrg;
+	/* Same red/orange for every artificial fixture */
+	const float fix_r = 1.00f, fix_g = 0.38f, fix_b = 0.10f;
 
 	if (!r_worldmodel)
 		return;
 
-	/* --- fixtures: focused, bullet-style --- */
-	for (i = 0; i < 8; i++) {
+	for (i = 0; i < 20; i++) {
 		best[i] = -1;
-		best_d2[i] = 1e12f;
-		skybest[i] = -1;
-		skyd2[i] = 1e12f;
+		best_score[i] = 1e12f;
 	}
 
 	/*
-	 * Select lights far from the player so pools are already active before
-	 * you walk up to the wall (was ~1100/1600 — felt like close-range pop-in).
+	 * Prefer fixtures on player-visible walls (in front of view), not only
+	 * the nearest lamps behind you — otherwise distant visible walls stay
+	 * dark until you walk up to them.
 	 */
 	for (i = 0; i < dl_num_lights; i++) {
 		const dl_light_t *L = &dl_lights[i];
 		vec3_t d;
-		float d2;
+		float dist, facing, score;
 		int placed = 0;
 		VectorSubtract(L->center, r_origin, d);
-		d2 = DotProduct(d, d);
-		if (d2 > 3200.0f * 3200.0f)
+		dist = VectorLength(d);
+		/* 2× prior fixture activation distance */
+		if (dist < 1.0f || dist > 19200.0f)
 			continue;
+		VectorScale(d, 1.0f / dist, d);
+		facing = DotProduct(d, viewAxis[0]);
+		/* Skip lamps clearly behind the view unless very close */
+		if (facing < -0.05f && dist > 350.0f)
+			continue;
+		/* Lower score = better: favor forward + nearer */
+		score = dist / (0.40f + (facing > 0.0f ? facing : 0.0f));
 		for (j = 0; j < nbest; j++) {
-			if (d2 < best_d2[j]) {
+			if (score < best_score[j]) {
 				int m;
-				if (nbest < 8)
+				if (nbest < 16)
 					nbest++;
 				for (m = nbest - 1; m > j; m--) {
 					best[m] = best[m - 1];
-					best_d2[m] = best_d2[m - 1];
+					best_score[m] = best_score[m - 1];
 				}
 				best[j] = i;
-				best_d2[j] = d2;
+				best_score[j] = score;
 				placed = 1;
 				break;
 			}
 		}
-		if (!placed && nbest < 8) {
+		if (!placed && nbest < 16) {
 			best[nbest] = i;
-			best_d2[nbest] = d2;
+			best_score[nbest] = score;
 			nbest++;
 		}
 	}
 
 	for (i = 0; i < nbest; i++) {
-		const dl_light_t *L = &dl_lights[best[i]];
-		float lum = L->emit[0] + L->emit[1] + L->emit[2];
-		float inten;
-		if (lum < 1e-3f)
-			continue;
-		/* Focused but strong — blaster is 200; keep tighter ~120 */
-		inten = 120.0f;
-		if (L->area > 200.0f)
-			inten = 150.0f;
-		DL_PushOneDlight(L->center, inten,
-			L->emit[0] / lum, L->emit[1] / lum, L->emit[2] / lum);
+		DL_PushOneDlight(dl_lights[best[i]].center, 240.0f, fix_r, fix_g, fix_b);
 		added++;
 	}
 
-	/* --- sky portals: same path, daylight color, larger radius --- */
-	for (i = 0; i < dl_num_skylights; i++) {
-		const dl_light_t *L = &dl_skylights[i];
-		vec3_t d;
-		float d2;
-		int placed = 0;
-		VectorSubtract(L->center, r_origin, d);
-		d2 = DotProduct(d, d);
-		if (d2 > 4000.0f * 4000.0f)
-			continue;
-		for (j = 0; j < nsky; j++) {
-			if (d2 < skyd2[j]) {
-				int m;
-				if (nsky < 8)
-					nsky++;
-				for (m = nsky - 1; m > j; m--) {
-					skybest[m] = skybest[m - 1];
-					skyd2[m] = skyd2[m - 1];
-				}
-				skybest[j] = i;
-				skyd2[j] = d2;
-				placed = 1;
-				break;
-			}
-		}
-		if (!placed && nsky < 8) {
-			skybest[nsky] = i;
-			skyd2[nsky] = d2;
-			nsky++;
-		}
-	}
-
-	for (i = 0; i < nsky; i++) {
-		const dl_light_t *L = &dl_skylights[skybest[i]];
-		/* Larger mark radius so openings light the room before you're on top */
-		DL_PushOneDlight(L->center, 520.0f, 0.85f, 0.95f, 1.10f);
-		added++;
-	}
+	/* Sun disabled for now — will be reimplemented differently. */
 
 	if (added && r_speeds && r_speeds->integer)
-		Com_Printf("dl emit dlights %i\n", added);
+		Com_Printf("dl emit dlights %i (fixtures only, no sun)\n", added);
+	(void)sunDir;
+	(void)sunOrg;
 }
 
 void R_DynLightPoint(const vec3_t p, vec3_t color)
 {
-	vec3_t normal, sun, scol, up;
-	float vis, gain, keep, skyadd, mod;
+	int lnum;
+	dlight_t *dl;
+	float add, mod;
 
-	/* Stock sample first (caller may have filled color); we blend sky when enabled */
+	/*
+	 * Match wall lighting: black base + only realtime dlights.
+	 * Replaces stock BSP sample so enemies/items vanish in the dark.
+	 */
 	if (!R_DynLightActive())
 		return;
-	/* Stale portals after map change / cache free — avoid dangling surf*. */
 	if (!r_worldmodel || dl_light_world != r_worldmodel)
 		return;
 	if (currententity) {
@@ -3560,29 +3602,22 @@ void R_DynLightPoint(const vec3_t p, vec3_t color)
 		return;
 	}
 
-	VectorSet(normal, 0.0f, 0.0f, 1.0f);
-	vis = DL_SkyVisibility(p, normal);
-	if (vis < 0.0f)
-		vis = 0.0f;
-	vis = vis * vis * (3.0f - 2.0f * vis);
-
+	VectorClear(color);
+	dl = r_newrefdef.dlights;
+	for (lnum = 0; lnum < r_newrefdef.num_dlights; lnum++, dl++) {
+		add = dl->intensity - (float)Distance(p, dl->origin);
+		if (add <= 0.0f)
+			continue;
+		/* Soft bell similar to SoftDlights (not flat linear skirt) */
+		{
+			float t = 1.0f - add / dl->intensity;
+			float g = expf(-4.5f * t * t);
+			add = dl->intensity * 1.55f * g * ONEDIV256;
+		}
+		VectorMA(color, add, dl->color, color);
+	}
 	mod = gl_modulate ? gl_modulate->value : 1.0f;
-	gain = (dl_skylight && dl_skylight->value > 0.0f) ? dl_skylight->value : 2.4f;
-	keep = 0.35f + 0.40f * (1.0f - vis);
-	skyadd = (0.85f * mod) * (gain / 2.4f);
-	if (dl_lightscale && dl_lightscale->value > 0.1f)
-		skyadd *= dl_lightscale->value;
-
-	up[0] = 0; up[1] = 0; up[2] = 1;
-	DL_SunDir(sun);
-	DL_SkyColor(up, scol);
-	color[0] = color[0] * keep + vis * skyadd * 0.15f * scol[0];
-	color[1] = color[1] * keep + vis * skyadd * 0.16f * scol[1];
-	color[2] = color[2] * keep + vis * skyadd * 0.20f * scol[2];
-	DL_SkyColor(sun, scol);
-	color[0] += vis * skyadd * 0.75f * scol[0];
-	color[1] += vis * skyadd * 0.55f * scol[1];
-	color[2] += vis * skyadd * 0.22f * scol[2];
+	VectorScale(color, mod, color);
 }
 
 void R_DynLightInit(void)
