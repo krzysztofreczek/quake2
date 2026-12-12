@@ -195,6 +195,8 @@ LIGHT SAMPLING
 static vec3_t	pointcolor;
 static cplane_t	*lightplane;		// used as shadow plane
 vec3_t			lightspot;
+static msurface_t	*lightsurf;		/* floor/wall hit by RecursiveLightPoint */
+static int		light_ds, light_dt;	/* luxel coords on lightsurf */
 
 static int RecursiveLightPoint (const mnode_t *node, const vec3_t start, const vec3_t end)
 {
@@ -262,10 +264,32 @@ static int RecursiveLightPoint (const mnode_t *node, const vec3_t start, const v
 		{
 			byte	*lightmap;
 			int		maps;
+			int		smax = (surf->extents[0] >> 4) + 1;
+			int		tmax = (surf->extents[1] >> 4) + 1;
+			int		luxel = (dt >> 4) * smax + (ds >> 4);
 
-			lightmap = surf->stain_samples + 3*((dt>>4) * ((surf->extents[0]>>4)+1) + (ds>>4));
+			lightsurf = surf;
+			light_ds = ds;
+			light_dt = dt;
 
-			r = 3*((surf->extents[0]>>4)+1)*((surf->extents[1]>>4)+1);
+			/*
+			 * Dynlight black-base: sample the baked luxel (usually black) so
+			 * props/items match the floor under them instead of stock qrad.
+			 */
+			if (R_DynLightActive() && surf->dl_baked && surf->dl_light &&
+				surf->dl_light_size == smax * tmax &&
+				luxel >= 0 && luxel < surf->dl_light_size) {
+				const float *dl = surf->dl_light + luxel * 3;
+				frac = gl_modulate->value * ONEDIV255;
+				pointcolor[0] = dl[0] * frac;
+				pointcolor[1] = dl[1] * frac;
+				pointcolor[2] = dl[2] * frac;
+				return 1;
+			}
+
+			lightmap = surf->stain_samples + 3 * luxel;
+
+			r = 3 * smax * tmax;
 			VectorClear(pointcolor);
 
 			frac = gl_modulate->value * ONEDIV255;
@@ -302,6 +326,9 @@ void R_LightPoint (const vec3_t p, vec3_t color)
 		color[0] = color[1] = color[2] = 1.0f;
 		return;
 	}
+
+	lightsurf = NULL;
+	light_ds = light_dt = 0;
 	
 	VectorSet(end, p[0], p[1], p[2] - 2048);
 	
@@ -311,8 +338,8 @@ void R_LightPoint (const vec3_t p, vec3_t color)
 	else
 		VectorCopy (pointcolor, color);
 
-	// add dynamic lights
-	if (currententity) {
+	/* Stock spherical dlights — skipped under dynlight (replaced below) */
+	if (currententity && !R_DynLightActive()) {
 		dl = r_newrefdef.dlights;
 		for (lnum = 0; lnum < r_newrefdef.num_dlights; lnum++, dl++)
 		{
@@ -326,11 +353,19 @@ void R_LightPoint (const vec3_t p, vec3_t color)
 
 	VectorScale(color, gl_modulate->value, color);
 
-	/* Match world daylight bake for entities / weapons when enabled */
-	if (R_DynLightActive())
-		R_DynLightPoint(p, color);
+	/*
+	 * Dynlight: entities AND view weapon share the SoftDlights luxel under
+	 * the sample point — same intensity and fixture RGB as walls/items.
+	 */
+	if (R_DynLightActive()) {
+		if (r >= 0 && lightsurf)
+			R_DynLightPointOnSurf(lightsurf, light_ds, light_dt, color);
+		else
+			R_DynLightPoint(p, color);
+	}
 
-	if (usingmodifiedlightmaps)
+	/* Keep fixture tint (orange/etc); stock desat would wash items/weapon grey */
+	if (usingmodifiedlightmaps && !R_DynLightActive())
 	{
 		float max = (color[0] + color[1] + color[2]) / 3;
 

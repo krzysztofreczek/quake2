@@ -369,7 +369,14 @@ static void GL_SetShadeLight(void)
 	}
 	else
 	{
-		R_LightPoint (currententity->origin, shadelight);
+		/*
+		 * Weapon samples the floor under the view (same luxel rules as items
+		 * at the player's feet) so fixture color/intensity match.
+		 */
+		if ( currententity->flags & RF_WEAPONMODEL )
+			R_LightPoint (r_newrefdef.vieworg, shadelight);
+		else
+			R_LightPoint (currententity->origin, shadelight);
 
 		// player lighting hack for communication back to server
 		// big hack!
@@ -405,19 +412,17 @@ static void GL_SetShadeLight(void)
 				shadelight[0] = shadelight[1] = shadelight[2] = 0.1f;
 		}
 
-		if ( currententity->flags & RF_GLOW )
-		{	// bonus items will pulse with time (skip when black — stay invisible)
+		/* Dynlight: no bonus glow pulse — armor/aid/etc stay dark with walls */
+		if ( (currententity->flags & RF_GLOW) && !R_DynLightActive() )
+		{	// bonus items will pulse with time
 			float	scale, min;
 
-			if (!R_DynLightActive() ||
-				(shadelight[0] + shadelight[1] + shadelight[2]) > 0.02f) {
-				scale = 0.1f * (float)sin(r_newrefdef.time*7);
-				for (i=0 ; i<3 ; i++) {
-					min = shadelight[i] * 0.8f;
-					shadelight[i] += scale;
-					if (shadelight[i] < min)
-						shadelight[i] = min;
-				}
+			scale = 0.1f * (float)sin(r_newrefdef.time*7);
+			for (i=0 ; i<3 ; i++) {
+				min = shadelight[i] * 0.8f;
+				shadelight[i] += scale;
+				if (shadelight[i] < min)
+					shadelight[i] = min;
 			}
 		}
 	}
@@ -512,6 +517,12 @@ void R_DrawAliasModel (model_t *model)
 
 
 	GL_SetShadeLight();
+
+	/* Truly hide unlit props/items/enemies (no dark silhouette on black floors) */
+	if (R_DynLightActive() &&
+		!(currententity->flags & (RF_WEAPONMODEL | RF_VIEWERMODEL | RF_FULLBRIGHT | RF_SHELL_MASK)) &&
+		(shadelight[0] + shadelight[1] + shadelight[2]) < 0.02f)
+		return;
 
 	if (currententity->flags & RF_DEPTHHACK) // hack the depth range to prevent view model from poking into walls
 		qglDepthRange( gldepthmin, gldepthmin + 0.3*(gldepthmax-gldepthmin) );
