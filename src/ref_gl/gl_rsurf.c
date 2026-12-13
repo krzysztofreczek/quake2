@@ -53,6 +53,8 @@ typedef struct
 
 static gllightmapstate_t gl_lms;
 
+static void LM_FillLightmapGutterAt (msurface_t *surf, byte *buf, int stride, int x, int y);
+
 
 static void		LM_InitBlock( void );
 static void		LM_UploadBlock( qboolean dynamic );
@@ -240,12 +242,17 @@ static void R_BlendLightmaps (qboolean isWorldModel)
 			smax = (surf->extents[0]>>4)+1;
 			tmax = (surf->extents[1]>>4)+1;
 
-			if ( LM_AllocBlock( smax, tmax, &surf->dlight_s, &surf->dlight_t ) )
+			/* Same 1-luxel gutter as static atlas — SoftDlights were cracking tile edges. */
+			if ( LM_AllocBlock( smax + 2, tmax + 2, &surf->dlight_s, &surf->dlight_t ) )
 			{
+				surf->dlight_s += 1;
+				surf->dlight_t += 1;
 				base = gl_lms.lightmap_buffer;
 				base += ( surf->dlight_t * BLOCK_WIDTH + surf->dlight_s ) * LIGHTMAP_BYTES;
 
 				R_BuildLightMap (surf, base, BLOCK_WIDTH*LIGHTMAP_BYTES);
+				LM_FillLightmapGutterAt(surf, gl_lms.lightmap_buffer, BLOCK_WIDTH,
+					surf->dlight_s, surf->dlight_t);
 			}
 			else
 			{
@@ -269,15 +276,19 @@ static void R_BlendLightmaps (qboolean isWorldModel)
 				LM_InitBlock();
 
 				// try uploading the block now
-				if ( !LM_AllocBlock( smax, tmax, &surf->dlight_s, &surf->dlight_t ) )
+				if ( !LM_AllocBlock( smax + 2, tmax + 2, &surf->dlight_s, &surf->dlight_t ) )
 				{
-					Com_Error( ERR_FATAL, "Consecutive calls to LM_AllocBlock(%d,%d) failed (dynamic)\n", smax, tmax );
+					Com_Error( ERR_FATAL, "Consecutive calls to LM_AllocBlock(%d,%d) failed (dynamic)\n", smax + 2, tmax + 2 );
 				}
+				surf->dlight_s += 1;
+				surf->dlight_t += 1;
 
 				base = gl_lms.lightmap_buffer;
 				base += ( surf->dlight_t * BLOCK_WIDTH + surf->dlight_s ) * LIGHTMAP_BYTES;
 
 				R_BuildLightMap (surf, base, BLOCK_WIDTH*LIGHTMAP_BYTES);
+				LM_FillLightmapGutterAt(surf, gl_lms.lightmap_buffer, BLOCK_WIDTH,
+					surf->dlight_s, surf->dlight_t);
 			}
 		}
 
@@ -1347,6 +1358,54 @@ void GL_BuildPolygonFromSurface(msurface_t *fa, bspModel_t *bspModel)
 
 /*
 ========================
+LM_FillLightmapGutterAt
+
+Copy the usable lightmap edge into the 1-luxel atlas gutter around (x,y).
+stride is in luxels (BLOCK_WIDTH). Used for static and dynamic lightmaps.
+========================
+*/
+static void LM_FillLightmapGutterAt (msurface_t *surf, byte *buf, int stride, int x, int y)
+{
+	int		smax, tmax, s, t;
+	byte	*src, *dst;
+
+	if (!surf || !buf)
+		return;
+	smax = (surf->extents[0] >> 4) + 1;
+	tmax = (surf->extents[1] >> 4) + 1;
+	if (x < 1 || y < 1 || x + smax >= stride || y + tmax >= BLOCK_HEIGHT)
+		return;
+
+	/* top / bottom rows */
+	for (s = 0; s < smax; s++) {
+		src = buf + ((y * stride + x + s) * LIGHTMAP_BYTES);
+		dst = buf + (((y - 1) * stride + x + s) * LIGHTMAP_BYTES);
+		dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+		src = buf + (((y + tmax - 1) * stride + x + s) * LIGHTMAP_BYTES);
+		dst = buf + (((y + tmax) * stride + x + s) * LIGHTMAP_BYTES);
+		dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+	}
+	/* left / right columns (incl. corners into gutter) */
+	for (t = -1; t <= tmax; t++) {
+		int row = y + t;
+		if (row < 0 || row >= BLOCK_HEIGHT)
+			continue;
+		src = buf + ((row * stride + x) * LIGHTMAP_BYTES);
+		dst = buf + ((row * stride + x - 1) * LIGHTMAP_BYTES);
+		dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+		src = buf + ((row * stride + x + smax - 1) * LIGHTMAP_BYTES);
+		dst = buf + ((row * stride + x + smax) * LIGHTMAP_BYTES);
+		dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+	}
+}
+
+static void LM_FillLightmapGutter (msurface_t *surf, byte *buf, int stride)
+{
+	LM_FillLightmapGutterAt(surf, buf, stride, surf->light_s, surf->light_t);
+}
+
+/*
+========================
 GL_CreateSurfaceLightmap
 ========================
 */
@@ -1361,13 +1420,20 @@ void GL_CreateSurfaceLightmap (msurface_t *surf)
 	smax = (surf->extents[0]>>4)+1;
 	tmax = (surf->extents[1]>>4)+1;
 
-	if ( !LM_AllocBlock( smax, tmax, &surf->light_s, &surf->light_t ) )
+	/*
+	 * Allocate a 1-luxel gutter around each surface so GL_LINEAR cannot
+	 * sample the neighboring atlas tile (tile-edge seams / black cracks).
+	 * light_s/t point at the usable rect; UV math stays stock (+8 half-texel).
+	 */
+	if ( !LM_AllocBlock( smax + 2, tmax + 2, &surf->light_s, &surf->light_t ) )
 	{
 		LM_UploadBlock( false );
 		LM_InitBlock();
-		if ( !LM_AllocBlock( smax, tmax, &surf->light_s, &surf->light_t ) )
-			Com_Error( ERR_FATAL, "Consecutive calls to LM_AllocBlock(%d,%d) failed\n", smax, tmax );
+		if ( !LM_AllocBlock( smax + 2, tmax + 2, &surf->light_s, &surf->light_t ) )
+			Com_Error( ERR_FATAL, "Consecutive calls to LM_AllocBlock(%d,%d) failed\n", smax + 2, tmax + 2 );
 	}
+	surf->light_s += 1;
+	surf->light_t += 1;
 
 	surf->lightmaptexturenum = gl_lms.current_lightmap_texture;
 
@@ -1376,6 +1442,7 @@ void GL_CreateSurfaceLightmap (msurface_t *surf)
 
 	R_SetCacheState( surf );
 	R_BuildLightMap (surf, base, BLOCK_WIDTH*LIGHTMAP_BYTES);
+	LM_FillLightmapGutter(surf, gl_lms.lightmap_buffer, BLOCK_WIDTH);
 }
 
 
