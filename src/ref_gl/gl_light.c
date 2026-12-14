@@ -742,8 +742,13 @@ void R_BuildLightMap (const msurface_t *surf, byte *dest, int stride)
 	/* Dynamic lightmap bake blends over baked styles */
 	if (R_DynLightActive()) {
 		R_DynLightApplySurface(surf, s_blocklights, size);
-		/* Player / enemies / items darken SoftSunVis where they block the sun. */
-		R_DynLightEntityShadows(surf, s_blocklights);
+		/*
+		 * SoftSunVis entity shadows only matter when luxels carry sun. Black
+		 * hybrid (pure-zero bake) skips — running traces on empty lightmaps
+		 * was wasted work and could speckledim SoftDlights mid-frame.
+		 */
+		if (!R_DynLightPathMode())
+			R_DynLightEntityShadows(surf, s_blocklights);
 	}
 
 // add all the dynamic lights
