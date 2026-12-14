@@ -740,8 +740,11 @@ void R_BuildLightMap (const msurface_t *surf, byte *dest, int stride)
 	}
 
 	/* Dynamic lightmap bake blends over baked styles */
-	if (R_DynLightActive())
+	if (R_DynLightActive()) {
 		R_DynLightApplySurface(surf, s_blocklights, size);
+		/* Player / enemies / items darken SoftSunVis where they block the sun. */
+		R_DynLightEntityShadows(surf, s_blocklights);
+	}
 
 // add all the dynamic lights
 	if (surf->dlightframe == r_framecount) {
