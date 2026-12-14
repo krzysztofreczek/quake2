@@ -21,6 +21,11 @@ extern "C" {
 #define DLG_MAX_LIGHTS		384
 #define DLG_LEAF_TRIS		4
 #define DLG_MAX_DIST		16384.0f
+#define DLG_MAX_ENT_TRIS	48000
+#define DLG_ENT_MAX_DIST	2400.0f
+#ifndef RF_SHELL_MASK
+#define RF_SHELL_MASK (RF_SHELL_HALF_DAM | RF_SHELL_GREEN | RF_SHELL_RED | RF_SHELL_BLUE | RF_SHELL_DOUBLE)
+#endif
 
 typedef struct {
 	float	v0[4];
@@ -77,12 +82,17 @@ static dlg_tri_t	*dlg_tris;
 static dlg_node_t	*dlg_nodes;
 static int			dlg_num_tris;
 static int			dlg_num_nodes;
+static dlg_tri_t	*dlg_world_tris;	/* cached world-only tris (post-compact) */
+static int			dlg_world_num_tris;
 static dlg_light_t	dlg_lights[DLG_MAX_LIGHTS];
 static int			dlg_num_lights;
 static const void	*dlg_world_key;
 static qboolean		dlg_ready;
 static size_t		dlg_out_cap;
 static size_t		dlg_luxel_cap;
+static int			dlg_frame_ents;
+static int			dlg_frame_ent_tris;
+static qboolean		dlg_bufs_world_only; /* GPU tri/node bufs match world cache */
 
 /* ---- embedded Metal Shading Language ---------------------------------- */
 
@@ -713,9 +723,304 @@ static void DLG_AddSurfaceTris(msurface_t *surf)
 	}
 }
 
-static qboolean DLG_BuildWorld(void)
+static void DLG_AvgSkinAlbedo(image_t *image, float out[3])
+{
+	int i, n;
+	double r = 0, g = 0, b = 0;
+	const byte *p;
+
+	out[0] = 0.55f; out[1] = 0.45f; out[2] = 0.35f;
+	if (!image || !image->pixels || image->width < 1 || image->height < 1)
+		return;
+	n = image->width * image->height;
+	if (n > 4096)
+		n = 4096;
+	p = image->pixels;
+	for (i = 0; i < n; i++, p += 3) {
+		r += p[0];
+		g += p[1];
+		b += p[2];
+	}
+	out[0] = (float)(r / (n * 255.0));
+	out[1] = (float)(g / (n * 255.0));
+	out[2] = (float)(b / (n * 255.0));
+}
+
+static void DLG_LocalToWorld(const float *origin, const vec3_t *axis,
+	const float local[3], float out[3])
+{
+	out[0] = origin[0] + axis[0][0] * local[0] + axis[1][0] * local[1] + axis[2][0] * local[2];
+	out[1] = origin[1] + axis[0][1] * local[0] + axis[1][1] * local[1] + axis[2][1] * local[2];
+	out[2] = origin[2] + axis[0][2] * local[0] + axis[1][2] * local[1] + axis[2][2] * local[2];
+}
+
+/* Match R_DrawAliasModel's roll/pitch axis tweak (needed for view weapon). */
+static void DLG_EntityAxis(const entity_t *ent, vec3_t tAxis[3])
+{
+	float sy, cy, sr;
+
+	VectorCopy(ent->axis[0], tAxis[0]);
+	VectorCopy(ent->axis[1], tAxis[1]);
+	VectorCopy(ent->axis[2], tAxis[2]);
+
+	Q_sincos(DEG2RAD(ent->angles[YAW]), &sy, &cy);
+	sr = (float)sin(DEG2RAD(-ent->angles[ROLL])) * 2.0f;
+	tAxis[2][0] = ent->axis[2][0] + sr * sy;
+	tAxis[2][1] = ent->axis[2][1] - sr * cy;
+	tAxis[2][2] = ent->axis[2][2];
+	sr = (float)sin(DEG2RAD(ent->angles[PITCH])) * sr;
+	tAxis[1][0] = ent->axis[1][0] + sr * cy;
+	tAxis[1][1] = ent->axis[1][1] + sr * sy;
+	tAxis[1][2] = -ent->axis[1][2];
+}
+
+/*
+ * Emit world-space MD2/MD3 tris for one alias entity (weapon, monster, item, barrel).
+ * Uses the same frame lerp as R_DrawAliasModel, without GL matrix state.
+ */
+static void DLG_AddAliasEntity(entity_t *ent)
+{
+	model_t *model;
+	aliasModel_t *alias;
+	aliasMesh_t *mesh, *lastMesh;
+	aliasFrame_t *frame, *oldframe;
+	vec3_t move, newScale, oldScale, delta, albedo, tAxis[3];
+	float backlerp, frontlerp, emit;
+	int newframeIdx, oldframeIdx;
+	image_t *skin;
+	int added = 0;
+	qboolean is_weapon;
+
+	if (!ent)
+		return;
+
+	is_weapon = (ent->flags & RF_WEAPONMODEL) ? true : false;
+	if (!is_weapon) {
+		vec3_t d;
+		VectorSubtract(ent->origin, r_origin, d);
+		if (VectorLength(d) > DLG_ENT_MAX_DIST)
+			return;
+	}
+
+	model = (model_t *)ent->model;
+	if (!model || model->type != mod_alias || !model->aliasModel)
+		return;
+	alias = model->aliasModel;
+	if (!alias->numFrames || !alias->frames || alias->numMeshes < 1)
+		return;
+
+	if (is_weapon && r_lefthand && r_lefthand->integer == 2)
+		return;
+
+	newframeIdx = ent->frame;
+	if ((unsigned)newframeIdx >= (unsigned)alias->numFrames)
+		newframeIdx = 0;
+	oldframeIdx = ent->oldframe;
+	if ((unsigned)oldframeIdx >= (unsigned)alias->numFrames)
+		oldframeIdx = 0;
+
+	frame = alias->frames + newframeIdx;
+	oldframe = alias->frames + oldframeIdx;
+
+	backlerp = ent->backlerp;
+	if (backlerp < 0.0f) backlerp = 0.0f;
+	if (backlerp > 1.0f) backlerp = 1.0f;
+	frontlerp = 1.0f - backlerp;
+
+	DLG_EntityAxis(ent, tAxis);
+
+	VectorSubtract(ent->oldorigin, ent->origin, delta);
+	move[0] = DotProduct(ent->axis[0], delta) + oldframe->translate[0];
+	move[1] = DotProduct(ent->axis[1], delta) + oldframe->translate[1];
+	move[2] = DotProduct(ent->axis[2], delta) + oldframe->translate[2];
+	move[0] = backlerp * move[0] + frontlerp * frame->translate[0];
+	move[1] = backlerp * move[1] + frontlerp * frame->translate[1];
+	move[2] = backlerp * move[2] + frontlerp * frame->translate[2];
+
+	if (newframeIdx == oldframeIdx)
+		VectorCopy(frame->scale, newScale);
+	else
+		VectorScale(frame->scale, frontlerp, newScale);
+	VectorScale(oldframe->scale, backlerp, oldScale);
+
+	skin = ent->skin;
+	if (!skin) {
+		if ((unsigned)ent->skinnum < (unsigned)alias->meshes[0].numSkins)
+			skin = alias->meshes[0].skins[ent->skinnum].image;
+		if (!skin && alias->meshes[0].numSkins)
+			skin = alias->meshes[0].skins[0].image;
+	}
+	DLG_AvgSkinAlbedo(skin, albedo);
+	/* Skins often have no CPU pixels — keep entities readable in the path blit. */
+	if (albedo[0] + albedo[1] + albedo[2] < 0.35f) {
+		albedo[0] = 0.70f; albedo[1] = 0.62f; albedo[2] = 0.50f;
+	} else {
+		albedo[0] = albedo[0] * 0.55f + 0.40f;
+		albedo[1] = albedo[1] * 0.55f + 0.35f;
+		albedo[2] = albedo[2] * 0.55f + 0.30f;
+	}
+	emit = is_weapon ? 0.35f : 0.08f;
+	if (ent->flags & RF_SHELL_RED) {
+		albedo[0] = 1.0f; albedo[1] = 0.25f; albedo[2] = 0.25f; emit = 0.5f;
+	} else if (ent->flags & RF_SHELL_GREEN) {
+		albedo[0] = 0.25f; albedo[1] = 1.0f; albedo[2] = 0.25f; emit = 0.5f;
+	} else if (ent->flags & RF_SHELL_BLUE) {
+		albedo[0] = 0.25f; albedo[1] = 0.25f; albedo[2] = 1.0f; emit = 0.5f;
+	}
+
+	for (mesh = alias->meshes, lastMesh = mesh + alias->numMeshes; mesh != lastMesh; mesh++) {
+		aliasVertex_t *v, *ov;
+		int i, t;
+
+		if (!mesh->numVerts || !mesh->numTris || !mesh->vertexes || !mesh->indices)
+			continue;
+
+		v = mesh->vertexes + newframeIdx * mesh->numVerts;
+		ov = mesh->vertexes + oldframeIdx * mesh->numVerts;
+
+		for (t = 0; t < mesh->numTris; t++) {
+			float local[3][3], world[3][3], e1[3], e2[3], n[3], len;
+			dlg_tri_t *tri;
+			index_t i0, i1, i2;
+
+			if (dlg_num_tris >= DLG_MAX_TRIS)
+				return;
+			if (dlg_frame_ent_tris >= DLG_MAX_ENT_TRIS)
+				return;
+
+			i0 = mesh->indices[t * 3 + 0];
+			i1 = mesh->indices[t * 3 + 1];
+			i2 = mesh->indices[t * 3 + 2];
+			if (i0 >= (index_t)mesh->numVerts || i1 >= (index_t)mesh->numVerts || i2 >= (index_t)mesh->numVerts)
+				continue;
+
+			for (i = 0; i < 3; i++) {
+				index_t idx = (i == 0) ? i0 : (i == 1) ? i1 : i2;
+				aliasVertex_t *a = &v[idx];
+				if (newframeIdx == oldframeIdx) {
+					local[i][0] = move[0] + a->point[0] * newScale[0];
+					local[i][1] = move[1] + a->point[1] * newScale[1];
+					local[i][2] = move[2] + a->point[2] * newScale[2];
+				} else {
+					aliasVertex_t *b = &ov[idx];
+					local[i][0] = move[0] + b->point[0] * oldScale[0] + a->point[0] * newScale[0];
+					local[i][1] = move[1] + b->point[1] * oldScale[1] + a->point[1] * newScale[1];
+					local[i][2] = move[2] + b->point[2] * oldScale[2] + a->point[2] * newScale[2];
+				}
+				DLG_LocalToWorld(ent->origin, tAxis, local[i], world[i]);
+			}
+
+			VectorSubtract(world[1], world[0], e1);
+			VectorSubtract(world[2], world[0], e2);
+			n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+			n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+			n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+			len = (float)sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+			if (len < 1e-6f)
+				continue;
+			n[0] /= len; n[1] /= len; n[2] /= len;
+
+			tri = &dlg_tris[dlg_num_tris++];
+			tri->v0[0] = world[0][0]; tri->v0[1] = world[0][1]; tri->v0[2] = world[0][2]; tri->v0[3] = 0;
+			tri->v1[0] = world[1][0]; tri->v1[1] = world[1][1]; tri->v1[2] = world[1][2]; tri->v1[3] = 0;
+			tri->v2[0] = world[2][0]; tri->v2[1] = world[2][1]; tri->v2[2] = world[2][2]; tri->v2[3] = 0;
+			tri->n[0] = n[0]; tri->n[1] = n[1]; tri->n[2] = n[2]; tri->n[3] = 0;
+			tri->albedo[0] = albedo[0]; tri->albedo[1] = albedo[1]; tri->albedo[2] = albedo[2];
+			tri->albedo[3] = emit;
+			dlg_frame_ent_tris++;
+			added++;
+		}
+	}
+
+	if (added > 0)
+		dlg_frame_ents++;
+}
+
+static void DLG_AddFrameEntities(void)
+{
+	entity_t *ent, *lastE;
+
+	dlg_frame_ents = 0;
+	dlg_frame_ent_tris = 0;
+	if (!r_newrefdef.num_entities || !r_newrefdef.entities)
+		return;
+
+	lastE = r_newrefdef.entities + r_newrefdef.num_entities;
+	for (ent = r_newrefdef.entities; ent != lastE; ent++) {
+		if (ent->flags & (RF_BEAM | RF_VIEWERMODEL))
+			continue;
+		/* Always keep the view weapon; skip only faint alpha FX. */
+		if (!(ent->flags & RF_WEAPONMODEL)
+			&& (ent->flags & RF_TRANSLUCENT) && !(ent->flags & RF_SHELL_MASK)
+			&& ent->alpha < 0.85f)
+			continue;
+		DLG_AddAliasEntity(ent);
+		if (dlg_frame_ent_tris >= DLG_MAX_ENT_TRIS || dlg_num_tris >= DLG_MAX_TRIS)
+			break;
+	}
+}
+
+static qboolean DLG_UploadAccel(void)
+{
+	dlg_triBuf = [dlg_device newBufferWithBytes:dlg_tris
+										length:sizeof(dlg_tri_t) * (size_t)dlg_num_tris
+									   options:MTLResourceStorageModeShared];
+	dlg_nodeBuf = [dlg_device newBufferWithBytes:dlg_nodes
+										 length:sizeof(dlg_node_t) * (size_t)dlg_num_nodes
+										options:MTLResourceStorageModeShared];
+	dlg_lightBuf = [dlg_device newBufferWithBytes:dlg_lights
+										  length:sizeof(dlg_light_t) * (size_t)(dlg_num_lights > 0 ? dlg_num_lights : 1)
+										 options:MTLResourceStorageModeShared];
+	return (dlg_triBuf && dlg_nodeBuf && dlg_lightBuf) ? true : false;
+}
+
+static qboolean DLG_RebuildBVH(void)
 {
 	int i, *order;
+
+	if (dlg_num_tris < 1)
+		return false;
+
+	order = (int *)malloc(sizeof(int) * (size_t)dlg_num_tris);
+	if (!order)
+		return false;
+	for (i = 0; i < dlg_num_tris; i++)
+		order[i] = i;
+
+	dlg_num_nodes = 0;
+	DLG_BuildNode(order, 0, dlg_num_tris);
+	if (!DLG_CompactLeaves(order)) {
+		free(order);
+		return false;
+	}
+	free(order);
+	return true;
+}
+
+/* World + animated alias entities for the current frame. */
+static qboolean DLG_BuildFrameWithEntities(void)
+{
+	if (!dlg_world_tris || dlg_world_num_tris < 1)
+		return false;
+	if (!dlg_tris || !dlg_nodes)
+		return false;
+
+	dlg_num_tris = dlg_world_num_tris;
+	memcpy(dlg_tris, dlg_world_tris, sizeof(dlg_tri_t) * (size_t)dlg_world_num_tris);
+
+	DLG_AddFrameEntities();
+
+	if (!DLG_RebuildBVH())
+		return false;
+	if (!DLG_UploadAccel())
+		return false;
+	dlg_bufs_world_only = false; /* includes alias entities */
+	return true;
+}
+
+static qboolean DLG_BuildWorld(void)
+{
+	int i;
 
 	if (!r_worldmodel)
 		return false;
@@ -735,34 +1040,23 @@ static qboolean DLG_BuildWorld(void)
 	if (dlg_num_tris < 1)
 		return false;
 
-	order = (int *)malloc(sizeof(int) * (size_t)dlg_num_tris);
-	if (!order)
+	if (!DLG_RebuildBVH())
 		return false;
-	for (i = 0; i < dlg_num_tris; i++)
-		order[i] = i;
 
-	DLG_BuildNode(order, 0, dlg_num_tris);
-	if (!DLG_CompactLeaves(order)) {
-		free(order);
+	/* Cache compacted world tris for per-frame entity merges. */
+	free(dlg_world_tris);
+	dlg_world_num_tris = dlg_num_tris;
+	dlg_world_tris = (dlg_tri_t *)malloc(sizeof(dlg_tri_t) * (size_t)dlg_world_num_tris);
+	if (!dlg_world_tris)
 		return false;
-	}
-	free(order);
+	memcpy(dlg_world_tris, dlg_tris, sizeof(dlg_tri_t) * (size_t)dlg_world_num_tris);
 
 	DLG_CollectLights();
 
-	/* Upload GPU buffers */
-	dlg_triBuf = [dlg_device newBufferWithBytes:dlg_tris
-										length:sizeof(dlg_tri_t) * (size_t)dlg_num_tris
-									   options:MTLResourceStorageModeShared];
-	dlg_nodeBuf = [dlg_device newBufferWithBytes:dlg_nodes
-										 length:sizeof(dlg_node_t) * (size_t)dlg_num_nodes
-										options:MTLResourceStorageModeShared];
-	dlg_lightBuf = [dlg_device newBufferWithBytes:dlg_lights
-										  length:sizeof(dlg_light_t) * (size_t)(dlg_num_lights > 0 ? dlg_num_lights : 1)
-										 options:MTLResourceStorageModeShared];
-	if (!dlg_triBuf || !dlg_nodeBuf || !dlg_lightBuf)
+	if (!DLG_UploadAccel())
 		return false;
 
+	dlg_bufs_world_only = true;
 	dlg_world_key = r_worldmodel;
 	Com_Printf("dynlight: GPU BVH %i tris, %i nodes, %i lights\n",
 		dlg_num_tris, dlg_num_nodes, dlg_num_lights);
@@ -849,7 +1143,10 @@ extern "C" void DL_GPU_Shutdown(void)
 	dlg_device = nil;
 	free(dlg_tris); dlg_tris = NULL;
 	free(dlg_nodes); dlg_nodes = NULL;
+	free(dlg_world_tris); dlg_world_tris = NULL;
 	dlg_num_tris = dlg_num_nodes = 0;
+	dlg_world_num_tris = 0;
+	dlg_bufs_world_only = false;
 	dlg_world_key = NULL;
 	dlg_ready = false;
 	dlg_out_cap = dlg_luxel_cap = 0;
@@ -860,6 +1157,14 @@ extern "C" qboolean DL_GPU_Active(void)
 	return dlg_ready;
 }
 
+extern "C" void DL_GPU_GetFrameEntStats(int *outEnts, int *outTris)
+{
+	if (outEnts)
+		*outEnts = dlg_frame_ents;
+	if (outTris)
+		*outTris = dlg_frame_ent_tris;
+}
+
 extern "C" void DL_GPU_InvalidateWorld(void)
 {
 	dlg_world_key = NULL;
@@ -868,13 +1173,16 @@ extern "C" void DL_GPU_InvalidateWorld(void)
 	dlg_lightBuf = nil;
 	dlg_num_tris = 0;
 	dlg_num_nodes = 0;
+	free(dlg_world_tris); dlg_world_tris = NULL;
+	dlg_world_num_tris = 0;
+	dlg_bufs_world_only = false;
 }
 
 extern "C" qboolean DL_GPU_EnsureWorld(void)
 {
 	if (!dlg_ready)
 		return false;
-	if (dlg_world_key == r_worldmodel && dlg_triBuf && dlg_nodeBuf)
+	if (dlg_world_key == r_worldmodel && dlg_world_tris && dlg_world_num_tris > 0)
 		return true;
 	return DLG_BuildWorld();
 }
@@ -894,6 +1202,9 @@ extern "C" qboolean DL_GPU_PathTrace(int w, int h, float tanx, float tany,
 	if (!dlg_ready || !outRGB || w < 1 || h < 1)
 		return false;
 	if (!DL_GPU_EnsureWorld())
+		return false;
+	/* Merge weapon / monsters / items into the BVH for this view. */
+	if (!DLG_BuildFrameWithEntities())
 		return false;
 
 	need = (size_t)w * (size_t)h * 3 * sizeof(float);
@@ -953,6 +1264,23 @@ extern "C" qboolean DL_GPU_PathTrace(int w, int h, float tanx, float tany,
 	return true;
 }
 
+/* Re-upload world-only BVH (path mode may have merged entities into GPU buffers). */
+static qboolean DLG_RestoreWorldBVH(void)
+{
+	if (!dlg_world_tris || dlg_world_num_tris < 1 || !dlg_tris || !dlg_nodes)
+		return false;
+	if (dlg_bufs_world_only && dlg_triBuf && dlg_nodeBuf)
+		return true;
+	dlg_num_tris = dlg_world_num_tris;
+	memcpy(dlg_tris, dlg_world_tris, sizeof(dlg_tri_t) * (size_t)dlg_world_num_tris);
+	if (!DLG_RebuildBVH())
+		return false;
+	if (!DLG_UploadAccel())
+		return false;
+	dlg_bufs_world_only = true;
+	return true;
+}
+
 extern "C" qboolean DL_GPU_BakeLuxels(int count, const float *posNormal,
 	float skylight, float lightscale, float modulate, int spp, unsigned seed,
 	float *outRGB)
@@ -967,6 +1295,8 @@ extern "C" qboolean DL_GPU_BakeLuxels(int count, const float *posNormal,
 	if (!dlg_ready || count < 1 || !posNormal || !outRGB)
 		return false;
 	if (!DL_GPU_EnsureWorld())
+		return false;
+	if (!DLG_RestoreWorldBVH())
 		return false;
 
 	inBytes = (size_t)count * 6 * sizeof(float);

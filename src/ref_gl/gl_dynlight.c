@@ -676,9 +676,14 @@ static void DL_CollectEntities(void)
 		/*
 		 * Skip FP viewer model (always in the list for mirrors) — it sits in
 		 * SoftDlight luxel→bulb segments and darkens walls as you turn.
-		 * Weapon / beams / ghosts also skip.
+		 * Beams / ghosts skip. Path-mode CPU fallback keeps the view weapon
+		 * as an AABB so the gun is not missing when Metal is off.
 		 */
-		if (ent->flags & (RF_BEAM | RF_VIEWERMODEL | RF_WEAPONMODEL | RF_TRANSLUCENT))
+		if (ent->flags & (RF_BEAM | RF_VIEWERMODEL | RF_TRANSLUCENT))
+			continue;
+		/* Path mode keeps the view weapon as an AABB for CPU fallback. */
+		if ((ent->flags & RF_WEAPONMODEL) &&
+			!(dl_mode && dl_mode->integer >= 2))
 			continue;
 		model = ent->model;
 		if (!model || model->type != mod_alias || !model->aliasModel)
@@ -3977,7 +3982,9 @@ static qboolean DL_PathTraceFrame(void)
 	DL_TonemapBlit(blend);
 	DL_DrawQuad();
 	DL_WriteDepth();
-	DL_DrawEntities();
+	/* GPU BVH already includes weapon/monsters/items; CPU fallback rasters them. */
+	if (!used_gpu)
+		DL_DrawEntities();
 
 	if (dl_dump->integer) {
 		static int dump_frames;
@@ -3992,12 +3999,17 @@ static qboolean DL_PathTraceFrame(void)
 	{
 		static int report_ms;
 		int now = Sys_Milliseconds();
+		int ent_n = dl_num_ents, ent_tris = 0;
 		if (r_speeds->integer || ((dl_log && dl_log->integer) && now - report_ms > 2000)) {
-			DL_RunLog("rt path: %s  %ix%i  %i ms  spp %i  lights %i  ents %i  bounce %i  scale %i\n",
+#ifdef __APPLE__
+			if (used_gpu)
+				DL_GPU_GetFrameEntStats(&ent_n, &ent_tris);
+#endif
+			DL_RunLog("rt path: %s  %ix%i  %i ms  spp %i  lights %i  ents %i  etris %i  bounce %i  scale %i\n",
 				used_gpu ? "GPU" : "CPU",
 				dl_w, dl_h, t1 - t0,
 				dl_spp ? dl_spp->integer : 1,
-				dl_num_lights, dl_num_ents,
+				dl_num_lights, ent_n, ent_tris,
 				dl_bounces ? dl_bounces->integer : 0,
 				dl_scale ? dl_scale->integer : 0);
 			report_ms = now;
@@ -4091,7 +4103,8 @@ qboolean R_DynLightFrame(void)
 #endif
 	}
 
-	if (dl_entity_shadows && dl_entity_shadows->integer)
+	/* Path mode always needs entity AABBs for CPU fallback; hybrid shadows optional. */
+	if (R_DynLightPathMode() || (dl_entity_shadows && dl_entity_shadows->integer))
 		DL_CollectEntities();
 	else
 		dl_num_ents = 0;
