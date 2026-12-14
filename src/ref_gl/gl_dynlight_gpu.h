@@ -32,4 +32,7 @@ qboolean	DL_GPU_BakeLuxels(int count, const float *posNormal,
 	float skylight, float lightscale, float modulate, int spp, unsigned seed,
 	float *outRGB);
 
+/* Alias entities injected into the last PathTrace BVH (weapon/monsters/items). */
+void		DL_GPU_GetFrameEntStats(int *outEnts, int *outTris);
+
 #endif
