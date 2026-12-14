@@ -1657,7 +1657,32 @@ static void DL_DrawQuadAlpha(float alpha)
 	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
 	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
-	qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, dl_w, dl_h, 0, GL_RGB, GL_UNSIGNED_BYTE, dl_pixels);
+	/*
+	 * Default GL_UNPACK_ALIGNMENT is 4. RGB rows whose byte length is not a
+	 * multiple of 4 (ultra widths like 426 or 675) are read skewed — the
+	 * blit looks tilted and channel-scrambled. Pad each row out to 4 bytes.
+	 */
+	{
+		int row = dl_w * 3;
+		int stride = (row + 3) & ~3;
+		const byte *upload = dl_pixels;
+		byte *padded = NULL;
+
+		if (stride != row) {
+			int y;
+			padded = (byte *)malloc((size_t)stride * (size_t)dl_h);
+			if (!padded)
+				return;
+			for (y = 0; y < dl_h; y++) {
+				memcpy(padded + y * stride, dl_pixels + y * row, (size_t)row);
+				if (stride > row)
+					memset(padded + y * stride + row, 0, (size_t)(stride - row));
+			}
+			upload = padded;
+		}
+		qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, dl_w, dl_h, 0, GL_RGB, GL_UNSIGNED_BYTE, upload);
+		free(padded);
+	}
 
 	qglMatrixMode(GL_PROJECTION);
 	qglPushMatrix();
