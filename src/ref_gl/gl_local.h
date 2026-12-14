@@ -375,6 +375,7 @@ void		R_DynLightPostFrame(void);
 void		R_DynLightDrawReflect(void);
 qboolean	R_DynLightPending(void);
 void		R_DynLightApplySurface(const msurface_t *surf, float *blocklights, int size);
+void		R_DynLightEntityShadows(const msurface_t *surf, float *blocklights);
 qboolean	R_DynLightSoftDlights(const msurface_t *surf, float *blocklights);
 void		R_DynLightPoint(const vec3_t p, vec3_t color);
 void		R_DynLightPointOnSurf(const msurface_t *surf, int ds, int dt, vec3_t color);

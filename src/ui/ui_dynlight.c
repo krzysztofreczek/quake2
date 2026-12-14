@@ -8,6 +8,7 @@
 static menuframework_s	s_dl_menu;
 
 static menulist_s		s_dl_enable_box;
+static menulist_s		s_dl_mode_box;
 static menulist_s		s_dl_quality_box;
 static menuslider_s		s_dl_lightscale_slider;
 static menuslider_s		s_dl_skylight_slider;
@@ -19,6 +20,8 @@ static menulist_s		s_dl_threads_box;
 static menulist_s		s_dl_gpu_box;
 static menuaction_s		s_dl_defaults_action;
 
+/* UI index 0 -> dl_mode 0 (hybrid), UI index 1 -> dl_mode 2 (path) */
+static const int dl_mode_cvals[] = { 0, 2 };
 static const int dl_quality_scales[] = { 8, 6, 4, 2, 1 };
 static const int dl_thread_counts[] = { 0, 1, 2, 4, 8 };
 
@@ -59,9 +62,17 @@ static int DL_ThreadsIndex(int threads)
 	return 4;
 }
 
+static int DL_ModeIndex(int mode)
+{
+	if (mode >= 2)
+		return 1;
+	return 0;
+}
+
 static void DL_EnsureCvars(void)
 {
 	Cvar_Get("dl_enable", "1", CVAR_ARCHIVE);
+	Cvar_Get("dl_mode", "0", CVAR_ARCHIVE);
 	Cvar_Get("dl_scale", "4", CVAR_ARCHIVE);
 	Cvar_Get("dl_lightscale", "1.35", CVAR_ARCHIVE);
 	Cvar_Get("dl_skylight", "2.4", CVAR_ARCHIVE);
@@ -71,15 +82,20 @@ static void DL_EnsureCvars(void)
 	Cvar_Get("dl_entity_shadows", "1", CVAR_ARCHIVE);
 	Cvar_Get("dl_threads", "0", CVAR_ARCHIVE);
 	Cvar_Get("dl_gpu", "1", CVAR_ARCHIVE);
+	Cvar_Get("dl_spp", "1", CVAR_ARCHIVE);
+	Cvar_Get("dl_bounces", "0", CVAR_ARCHIVE);
+	Cvar_Get("dl_accum", "1", CVAR_ARCHIVE);
 }
 
 static void DL_SetMenuItemValues(void)
 {
-	int scale, threads;
+	int scale, threads, mode;
 
 	DL_EnsureCvars();
 
 	s_dl_enable_box.curvalue = Cvar_VariableIntValue("dl_enable") != 0;
+	mode = Cvar_VariableIntValue("dl_mode");
+	s_dl_mode_box.curvalue = DL_ModeIndex(mode);
 	scale = Cvar_VariableIntValue("dl_scale");
 	s_dl_quality_box.curvalue = DL_QualityFromScale(scale);
 	s_dl_lightscale_slider.curvalue = DL_Clamp(5, 30, Cvar_VariableValue("dl_lightscale") * 10.0f);
@@ -96,6 +112,17 @@ static void DL_SetMenuItemValues(void)
 static void DL_EnableFunc(void *unused)
 {
 	Cvar_SetValue("dl_enable", (float)s_dl_enable_box.curvalue);
+}
+
+static void DL_ModeFunc(void *unused)
+{
+	int i = s_dl_mode_box.curvalue;
+	if (i < 0) i = 0;
+	if (i > 1) i = 1;
+	Cvar_SetValue("dl_mode", (float)dl_mode_cvals[i]);
+	/* Path mode: prefer readable internal res on M1 */
+	if (dl_mode_cvals[i] >= 2 && Cvar_VariableIntValue("dl_scale") >= 6)
+		Cvar_SetValue("dl_scale", 4);
 }
 
 static void DL_QualityFunc(void *unused)
@@ -152,6 +179,7 @@ static void DL_GpuFunc(void *unused)
 static void DL_DefaultsFunc(void *unused)
 {
 	Cvar_SetDefault("dl_enable");
+	Cvar_SetDefault("dl_mode");
 	Cvar_SetDefault("dl_scale");
 	Cvar_SetDefault("dl_lightscale");
 	Cvar_SetDefault("dl_skylight");
@@ -174,6 +202,7 @@ static void DL_MenuDraw(menuframework_s *self)
 static void DL_MenuInit(void)
 {
 	static const char *yesno_names[] = { "no", "yes", 0 };
+	static const char *mode_names[] = { "hybrid", "path trace", 0 };
 	static const char *quality_names[] = { "fast", "low", "medium", "high", "ultra", 0 };
 	static const char *thread_names[] = { "auto", "1", "2", "4", "8", 0 };
 	int y;
@@ -191,15 +220,23 @@ static void DL_MenuInit(void)
 	s_dl_enable_box.generic.name = "dynamic lighting";
 	s_dl_enable_box.generic.callback = DL_EnableFunc;
 	s_dl_enable_box.itemnames = yesno_names;
-	s_dl_enable_box.generic.statusbar = "Bake daylight into lightmaps (window light)";
+	s_dl_enable_box.generic.statusbar = "Master switch for hybrid SoftDlights / path trace";
+
+	s_dl_mode_box.generic.type = MTYPE_SPINCONTROL;
+	s_dl_mode_box.generic.x = 0;
+	s_dl_mode_box.generic.y = y += 10;
+	s_dl_mode_box.generic.name = "lighting";
+	s_dl_mode_box.generic.callback = DL_ModeFunc;
+	s_dl_mode_box.itemnames = mode_names;
+	s_dl_mode_box.generic.statusbar = "hybrid=black world+fixtures/projectiles; path=fullscreen raytrace";
 
 	s_dl_quality_box.generic.type = MTYPE_SPINCONTROL;
 	s_dl_quality_box.generic.x = 0;
 	s_dl_quality_box.generic.y = y += 10;
-	s_dl_quality_box.generic.name = "bake quality";
+	s_dl_quality_box.generic.name = "path quality";
 	s_dl_quality_box.generic.callback = DL_QualityFunc;
 	s_dl_quality_box.itemnames = quality_names;
-	s_dl_quality_box.generic.statusbar = "Higher = faster first-pass bake budget";
+	s_dl_quality_box.generic.statusbar = "Path-trace internal resolution (higher = sharper, slower)";
 
 	s_dl_lightscale_slider.generic.type = MTYPE_SLIDER;
 	s_dl_lightscale_slider.generic.x = 0;
@@ -208,7 +245,7 @@ static void DL_MenuInit(void)
 	s_dl_lightscale_slider.generic.callback = DL_LightscaleFunc;
 	s_dl_lightscale_slider.minvalue = 5;
 	s_dl_lightscale_slider.maxvalue = 30;
-	s_dl_lightscale_slider.generic.statusbar = "Overall baked lightmap intensity";
+	s_dl_lightscale_slider.generic.statusbar = "Path-trace exposure / SoftDlights intensity scale";
 
 	s_dl_skylight_slider.generic.type = MTYPE_SLIDER;
 	s_dl_skylight_slider.generic.x = 0;
@@ -217,7 +254,7 @@ static void DL_MenuInit(void)
 	s_dl_skylight_slider.generic.callback = DL_SkylightFunc;
 	s_dl_skylight_slider.minvalue = 0;
 	s_dl_skylight_slider.maxvalue = 50;
-	s_dl_skylight_slider.generic.statusbar = "Sun and window light through openings";
+	s_dl_skylight_slider.generic.statusbar = "Path-trace sky intensity (unused in black hybrid)";
 
 	s_dl_reflect_slider.generic.type = MTYPE_SLIDER;
 	s_dl_reflect_slider.generic.x = 0;
@@ -226,7 +263,7 @@ static void DL_MenuInit(void)
 	s_dl_reflect_slider.generic.callback = DL_ReflectFunc;
 	s_dl_reflect_slider.minvalue = 0;
 	s_dl_reflect_slider.maxvalue = 10;
-	s_dl_reflect_slider.generic.statusbar = "Baked reflection layer; 0 = off";
+	s_dl_reflect_slider.generic.statusbar = "Hybrid reflection layer; 0 = off";
 
 	s_dl_entity_light_box.generic.type = MTYPE_SPINCONTROL;
 	s_dl_entity_light_box.generic.x = 0;
@@ -234,7 +271,7 @@ static void DL_MenuInit(void)
 	s_dl_entity_light_box.generic.name = "entity lighting";
 	s_dl_entity_light_box.generic.callback = DL_EntityLightFunc;
 	s_dl_entity_light_box.itemnames = yesno_names;
-	s_dl_entity_light_box.generic.statusbar = "Enemies and items match world daylight";
+	s_dl_entity_light_box.generic.statusbar = "Enemies and items match SoftDlights floor luxels";
 
 	s_dl_weapon_light_box.generic.type = MTYPE_SPINCONTROL;
 	s_dl_weapon_light_box.generic.x = 0;
@@ -242,7 +279,7 @@ static void DL_MenuInit(void)
 	s_dl_weapon_light_box.generic.name = "weapon lighting";
 	s_dl_weapon_light_box.generic.callback = DL_WeaponLightFunc;
 	s_dl_weapon_light_box.itemnames = yesno_names;
-	s_dl_weapon_light_box.generic.statusbar = "View weapon uses the same daylight model";
+	s_dl_weapon_light_box.generic.statusbar = "View weapon uses SoftDlights floor luxels";
 
 	s_dl_entity_shadows_box.generic.type = MTYPE_SPINCONTROL;
 	s_dl_entity_shadows_box.generic.x = 0;
@@ -250,15 +287,15 @@ static void DL_MenuInit(void)
 	s_dl_entity_shadows_box.generic.name = "entity shadows";
 	s_dl_entity_shadows_box.generic.callback = DL_EntityShadowsFunc;
 	s_dl_entity_shadows_box.itemnames = yesno_names;
-	s_dl_entity_shadows_box.generic.statusbar = "Enemies cast soft shadows on nearby walls";
+	s_dl_entity_shadows_box.generic.statusbar = "Player/enemies/items carve SoftDlights shadows";
 
 	s_dl_gpu_box.generic.type = MTYPE_SPINCONTROL;
 	s_dl_gpu_box.generic.x = 0;
 	s_dl_gpu_box.generic.y = y += 20;
-	s_dl_gpu_box.generic.name = "metal bake";
+	s_dl_gpu_box.generic.name = "metal gpu";
 	s_dl_gpu_box.generic.callback = DL_GpuFunc;
 	s_dl_gpu_box.itemnames = yesno_names;
-	s_dl_gpu_box.generic.statusbar = "Use Apple Silicon Metal for luxel bake";
+	s_dl_gpu_box.generic.statusbar = "Use Apple Silicon Metal for path trace / BVH";
 
 	s_dl_threads_box.generic.type = MTYPE_SPINCONTROL;
 	s_dl_threads_box.generic.x = 0;
@@ -266,7 +303,7 @@ static void DL_MenuInit(void)
 	s_dl_threads_box.generic.name = "cpu threads";
 	s_dl_threads_box.generic.callback = DL_ThreadsFunc;
 	s_dl_threads_box.itemnames = thread_names;
-	s_dl_threads_box.generic.statusbar = "CPU workers when Metal is off; auto uses cores";
+	s_dl_threads_box.generic.statusbar = "CPU path-trace workers when Metal is off; auto uses cores";
 
 	s_dl_defaults_action.generic.type = MTYPE_ACTION;
 	s_dl_defaults_action.generic.x = 0;
@@ -281,6 +318,7 @@ static void DL_MenuInit(void)
 	s_dl_menu.key = NULL;
 
 	Menu_AddItem(&s_dl_menu, (void *)&s_dl_enable_box);
+	Menu_AddItem(&s_dl_menu, (void *)&s_dl_mode_box);
 	Menu_AddItem(&s_dl_menu, (void *)&s_dl_quality_box);
 	Menu_AddItem(&s_dl_menu, (void *)&s_dl_lightscale_slider);
 	Menu_AddItem(&s_dl_menu, (void *)&s_dl_skylight_slider);

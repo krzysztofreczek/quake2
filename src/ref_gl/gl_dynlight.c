@@ -46,6 +46,7 @@ typedef struct dl_ent_s {
 	vec3_t		albedo;
 	float		radius;		/* approx half-extent for shadow caster filter */
 	qboolean	valid;
+	qboolean	is_local;	/* FP player capsule — floor/overhead shadows only */
 } dl_ent_t;
 
 typedef struct {
@@ -707,7 +708,8 @@ static void DL_CollectEntities(void)
 			/* Half-diagonal; skip tiny bobbing pickups (weird angle blotches). */
 			e->radius = 0.5f * VectorLength(ext);
 		}
-		if (e->radius < 14.0f)
+		/* Keep items (~armor/ammo) as casters; skip dust-sized pickups. */
+		if (e->radius < 10.0f)
 			continue;
 
 		skin = ent->skin;
@@ -721,17 +723,30 @@ static void DL_CollectEntities(void)
 		} else if (ent->flags & RF_SHELL_BLUE) {
 			e->albedo[0] = 0.2f; e->albedo[1] = 0.2f; e->albedo[2] = 1.0f;
 		}
+		e->is_local = false;
 		e->valid = true;
 		dl_num_ents++;
 	}
 
 	/*
-	 * Do NOT inject a first-person vieworg OBB. Luxels are biased into the
-	 * room, so a local-player hull sits on every SoftDlight segment and
-	 * carves view-dependent dark wedges ("angles messed up"). Visible
-	 * player meshes (deathmatch / RF_VIEWERMODEL / mirrors) are collected
-	 * above and still cast; FP body shadows need a dedicated path later.
+	 * Local player capsule for floor / overhead SoftDlights shadows only.
+	 * A full vieworg OBB on every luxel→bulb segment carved view-dependent
+	 * wall wedges as you turned — is_local shadows skip vertical walls.
 	 */
+	if (dl_num_ents < DL_MAX_ENTS) {
+		dl_ent_t *e = &dl_ents[dl_num_ents];
+		memset(e, 0, sizeof(*e));
+		e->origin[0] = r_origin[0];
+		e->origin[1] = r_origin[1];
+		e->origin[2] = r_origin[2] - 22.0f;
+		e->axis[0][0] = e->axis[1][1] = e->axis[2][2] = 1.0f;
+		e->mins[0] = -16.0f; e->mins[1] = -16.0f; e->mins[2] = -24.0f;
+		e->maxs[0] = 16.0f; e->maxs[1] = 16.0f; e->maxs[2] = 32.0f;
+		e->radius = 28.0f;
+		e->is_local = true;
+		e->valid = true;
+		dl_num_ents++;
+	}
 }
 
 static void DL_SampleTexture(const msurface_t *surf, const vec3_t p, vec3_t albedo)
@@ -1793,7 +1808,7 @@ qboolean R_DynLightActive(void)
 
 qboolean R_DynLightPathMode(void)
 {
-	return false; /* path tracer removed */
+	return R_DynLightEnabled() && dl_mode && dl_mode->integer >= 2;
 }
 
 static void DL_FreeSurfaceCaches(void)
@@ -2066,21 +2081,22 @@ static float DL_EntityShadowFactor(const vec3_t luxelPos, const vec3_t normal)
 }
 
 /*
- * True if any collected model OBB sits between `from` and `to` (exclusive).
- * Used by SoftDlights so player/enemies/items carve dynamic wall shadows.
+ * Index of the first model OBB between `from` and `to`, or -1.
+ * SoftDlights / sun-shadow passes use this so player/enemies/items carve
+ * dynamic shadows. Local player is filtered by the caller (floors only).
  */
-static qboolean DL_EntityBlocksSegment(const vec3_t from, const vec3_t to)
+static int DL_EntityBlockerIndex(const vec3_t from, const vec3_t to)
 {
 	vec3_t d;
 	float dist;
 	int i;
 
 	if (dl_num_ents < 1)
-		return false;
+		return -1;
 	VectorSubtract(to, from, d);
 	dist = VectorLength(d);
 	if (dist < 4.0f)
-		return false;
+		return -1;
 	VectorScale(d, 1.0f / dist, d);
 	for (i = 0; i < dl_num_ents; i++) {
 		const dl_ent_t *e = &dl_ents[i];
@@ -2103,8 +2119,32 @@ static qboolean DL_EntityBlocksSegment(const vec3_t from, const vec3_t to)
 			continue;
 		if (!DL_RayOrientedAABB(from, d, DL_EPS, dist - 2.0f, e, &t, pos, n))
 			continue;
-		return true;
+		return i;
 	}
+	return -1;
+}
+
+static qboolean DL_EntityBlocksSegment(const vec3_t from, const vec3_t to)
+{
+	return DL_EntityBlockerIndex(from, to) >= 0;
+}
+
+/* Local FP capsule only shadows floors / near-overhead SoftDlights. */
+static qboolean DL_LocalShadowApplies(const dl_ent_t *e, const msurface_t *surf,
+	const vec3_t light_world)
+{
+	float up;
+
+	if (!e || !e->is_local || !surf || !surf->plane)
+		return true;
+	up = surf->plane->normal[2];
+	if (surf->flags & SURF_PLANEBACK)
+		up = -up;
+	if (up >= 0.40f)
+		return true; /* floors / ramps */
+	/* Overhead SoftDlight onto a wall still gets a soft contact shadow. */
+	if (light_world[2] > e->origin[2] + 48.0f)
+		return true;
 	return false;
 }
 
@@ -2463,119 +2503,18 @@ static void DL_LocalEmitLights(const vec3_t pos, const vec3_t normal, vec3_t out
 /*
  * Algo 104 luxel bake: pure black. Dynamic SoftDlight VPLs supply all wall light.
  */
+/*
+ * Hybrid product look: pure black luxels. All light comes from SoftDlights
+ * fixtures + stock projectile/muzzle dlights at draw time — no SoftSunVis /
+ * openSky / portal pre-bake.
+ */
 static void DL_ShadeLuxel(msurface_t *surf, int s, int t, vec3_t lighting)
 {
-	vec3_t pos, origin, normal, sun, pdir, skyDir;
-	float vis, portal, openSky, bounce, nd, pnd, gain, skyadd, lightscale, m, term;
-	int k;
-
+	(void)surf;
+	(void)s;
+	(void)t;
 	VectorClear(lighting);
 	__sync_fetch_and_add(&dl_stat_luxels, 1);
-
-	DL_LuxelOrigin(surf, s, t, pos);
-	DL_SurfNormal(surf, normal);
-	DL_SunDir(sun);
-	VectorMA(pos, DL_EPS * 3.0f, normal, origin);
-
-	/*
-	 * SoftSunVis: sun disk through openings.
-	 * HardPortalVis + openSky: sky through holes even when sun is aimed elsewhere.
-	 */
-	vis = DL_SoftSunVisWorld(pos, normal, 5.0f);
-	portal = DL_HardPortalVis(pos, normal, pdir);
-
-	openSky = 0.0f;
-	if (normal[2] > 0.15f) {
-		float hits = 0.0f;
-		/*
-		 * Dense upper hemisphere — ceiling holes are often offset / angled
-		 * (beams block zenith). Straight-up probes failed under the stage.
-		 */
-		for (k = 0; k < 24; k++) {
-			float u = ((float)k + 0.5f) / 24.0f;
-			float z = 0.20f + 0.80f * u; /* 0.20..1.0 — skip near-horizon wall leaks */
-			float r = sqrtf(1.0f - z * z);
-			float a = (float)k * 2.399963f; /* golden angle */
-			skyDir[0] = cosf(a) * r;
-			skyDir[1] = sinf(a) * r;
-			skyDir[2] = z;
-			__sync_fetch_and_add(&dl_stat_sun_rays, 1);
-			if (DL_RayReachesSkyEx(origin, skyDir, DL_MAX_DIST, true)) {
-				hits += 1.0f;
-				__sync_fetch_and_add(&dl_stat_sun_hit, 1);
-			}
-		}
-		if (portal > 0.5f) {
-			__sync_fetch_and_add(&dl_stat_sun_rays, 1);
-			if (DL_RayReachesSkyEx(origin, pdir, DL_MAX_DIST, true)) {
-				hits += 3.0f;
-				__sync_fetch_and_add(&dl_stat_sun_hit, 1);
-			}
-		}
-		openSky = hits / 27.0f;
-		if (openSky > 1.0f)
-			openSky = 1.0f;
-	}
-
-	bounce = 0.0f;
-	if (vis < 0.70f && portal < 0.5f && openSky < 0.3f) {
-		float ind = DL_IndirectSun(pos, normal);
-		bounce = ind * (1.0f - vis * 0.85f);
-	}
-
-	nd = DotProduct(normal, sun);
-	if (nd < 0.0f)
-		nd = 0.0f;
-	pnd = DotProduct(normal, pdir);
-	if (pnd < 0.0f)
-		pnd = 0.0f;
-
-	gain = (dl_skylight && dl_skylight->value > 0.0f) ? dl_skylight->value : 3.0f;
-	lightscale = (dl_lightscale && dl_lightscale->value > 0.0f) ? dl_lightscale->value : 1.55f;
-	skyadd = 155.0f * gain;
-
-	/* Direct sun through openings (warm morning). */
-	term = vis * (0.55f + 0.45f * nd) * skyadd * lightscale;
-	lighting[0] = term * 1.15f;
-	lighting[1] = term * 1.05f;
-	lighting[2] = term * 0.90f;
-
-	/* Sky through nearest visible portal (ceiling hole / window). */
-	if (portal > 0.5f) {
-		float pterm = (0.45f + 0.55f * pnd) * skyadd * 1.15f * lightscale;
-		lighting[0] += pterm * 1.05f;
-		lighting[1] += pterm * 1.08f;
-		lighting[2] += pterm * 1.15f;
-	}
-
-	/* Open sky above floors/ledges — the ceiling-hole case (strong). */
-	if (openSky > 0.04f) {
-		float oterm = openSky * skyadd * 1.55f * lightscale * (0.35f + 0.65f * normal[2]);
-		lighting[0] += oterm * 1.05f;
-		lighting[1] += oterm * 1.10f;
-		lighting[2] += oterm * 1.22f;
-	}
-
-	/* First bounce fill — sealed rooms stay dark. */
-	if (bounce > 0.02f) {
-		float bterm = bounce * skyadd * 0.55f * lightscale;
-		lighting[0] += bterm * 1.05f;
-		lighting[1] += bterm * 1.00f;
-		lighting[2] += bterm * 0.95f;
-	}
-
-	m = lighting[0];
-	if (lighting[1] > m) m = lighting[1];
-	if (lighting[2] > m) m = lighting[2];
-	if (m > 480.0f) {
-		float sc = 480.0f / m;
-		lighting[0] *= sc;
-		lighting[1] *= sc;
-		lighting[2] *= sc;
-	}
-	if (m > 1.0f)
-		__sync_fetch_and_add(&dl_stat_luxel_sun, 1);
-
 }
 
 /*
@@ -2985,11 +2924,70 @@ static void DL_BlurLightmap(msurface_t *surf, int smax, int tmax)
 	free(inside);
 }
 
+/*
+ * Kill SoftSunVis / bounce fireflies: luxels much brighter than their
+ * in-face neighbors get clamped (no cross-surface heal zippers).
+ */
+static void DL_SuppressFireflies(msurface_t *surf, int smax, int tmax)
+{
+	int s, t, ns, nt, size;
+	float *tmp, *src, *dst;
+	byte *inside;
+
+	size = smax * tmax;
+	if (size < 4 || !surf->dl_light)
+		return;
+	inside = DL_LuxelInsideMask(surf, smax, tmax);
+	if (!inside)
+		return;
+	tmp = (float *)malloc((size_t)size * 3 * sizeof(float));
+	if (!tmp) {
+		free(inside);
+		return;
+	}
+	memcpy(tmp, surf->dl_light, (size_t)size * 3 * sizeof(float));
+	for (t = 0; t < tmax; t++) {
+		for (s = 0; s < smax; s++) {
+			float sum = 0.0f, n = 0.0f, lum, neigh;
+			if (!inside[t * smax + s])
+				continue;
+			src = tmp + (t * smax + s) * 3;
+			lum = src[0] + src[1] + src[2];
+			if (lum < 40.0f)
+				continue;
+			for (nt = t - 1; nt <= t + 1; nt++) {
+				if (nt < 0 || nt >= tmax)
+					continue;
+				for (ns = s - 1; ns <= s + 1; ns++) {
+					float *p;
+					if (ns < 0 || ns >= smax || (ns == s && nt == t))
+						continue;
+					if (!inside[nt * smax + ns])
+						continue;
+					p = tmp + (nt * smax + ns) * 3;
+					sum += p[0] + p[1] + p[2];
+					n += 1.0f;
+				}
+			}
+			if (n < 2.0f)
+				continue;
+			neigh = sum / n;
+			if (lum > neigh * 2.2f + 30.0f) {
+				float sc = (neigh * 1.65f + 20.0f) / lum;
+				dst = surf->dl_light + (t * smax + s) * 3;
+				dst[0] = src[0] * sc;
+				dst[1] = src[1] * sc;
+				dst[2] = src[2] * sc;
+			}
+		}
+	}
+	free(tmp);
+	free(inside);
+}
+
 static void DL_BakeWholeSurface(msurface_t *surf)
 {
-	int smax, tmax, size, s, t;
-	vec3_t sample;
-	float *slot;
+	int smax, tmax, size;
 	qboolean do_reflect;
 
 	smax = (surf->extents[0] >> 4) + 1;
@@ -3003,19 +3001,16 @@ static void DL_BakeWholeSurface(msurface_t *surf)
 	if (do_reflect && !DL_EnsureReflectCache(surf, size))
 		do_reflect = false;
 
-	/*
-	 * CPU SoftSunVis luxel shade is the product look. Metal BakeLuxels NEE
-	 * differs — keep CPU shade; dl_gpu still builds the BVH for later kernels.
-	 */
-	for (t = 0; t < tmax; t++) {
-		for (s = 0; s < smax; s++) {
-			DL_ShadeLuxel(surf, s, t, sample);
-			slot = surf->dl_light + (t * smax + s) * 3;
-			slot[0] = sample[0];
-			slot[1] = sample[1];
-			slot[2] = sample[2];
+	/* Fast black fill — SoftDlights supply all light at draw time. */
+	memset(surf->dl_light, 0, (size_t)size * 3 * sizeof(float));
+	__sync_fetch_and_add(&dl_stat_luxels, size);
 
-			if (do_reflect) {
+	if (do_reflect) {
+		int s, t;
+		vec3_t sample;
+		float *slot;
+		for (t = 0; t < tmax; t++) {
+			for (s = 0; s < smax; s++) {
 				DL_ShadeReflectLuxel(surf, s, t, sample);
 				slot = surf->dl_reflect + (t * smax + s) * 3;
 				slot[0] = sample[0];
@@ -3024,10 +3019,6 @@ static void DL_BakeWholeSurface(msurface_t *surf)
 			}
 		}
 	}
-	/* Fill → mild interior blur → re-fill (algo 87). No seam heal. */
-	DL_FillPaddingLuxels(surf, smax, tmax);
-	DL_BlurLightmap(surf, smax, tmax);
-	DL_FillPaddingLuxels(surf, smax, tmax);
 	surf->dl_baked = 1;
 	surf->dl_dirty = 1;
 	if (do_reflect) {
@@ -3188,7 +3179,7 @@ static void DL_BakeSurfacesParallel(msurface_t **list, int count)
 static void DL_UpdateLightmaps(void)
 {
 	int i, budget, scale, baked_surfs, guard, pending;
-	const int ALGO = 118; /* dense openSky + hole-floor SoftDlights; SoftSunVis */
+	const int ALGO = 121; /* black hybrid: no SoftSunVis; fixtures + stock dlights only */
 	static float prev_reflect = -1.0f;
 	static float prev_focus = -1.0f;
 	static float prev_sun_yaw = -9999.0f;
@@ -3205,7 +3196,7 @@ static void DL_UpdateLightmaps(void)
 		DL_InvalidateLightmapBakes();
 		dl_num_vpls = 0; /* force portal SoftDlight / VPL rebuild for new algo */
 		dl_vpl_world = NULL;
-		DL_RunLog("dynlight: rebaking lightmaps (algo %i, morning light)\n", ALGO);
+		DL_RunLog("dynlight: rebaking lightmaps (algo %i, black hybrid)\n", ALGO);
 	}
 
 	/* Focus / debug / sun direction — rebake local slice when they change */
@@ -3440,6 +3431,10 @@ qboolean R_DynLightPending(void)
 	if (!R_DynLightActive() || !r_worldmodel)
 		return false;
 
+	/* Path mode draws every frame; never hold the loading plaque. */
+	if (R_DynLightPathMode())
+		return false;
+
 	/* First full pass done — never re-hold the loading plaque for
 	 * incremental entity-shadow dirties. */
 	if (dl_lm_fullpass_done)
@@ -3629,11 +3624,11 @@ qboolean R_DynLightSoftDlights(const msurface_t *surf, float *blocklights)
 					g_fade = expf(-5.5f * tnorm * tnorm);
 					add = frad * (8.0f * g_bulb + 0.85f * g_fade);
 					if (add > 0.5f && lux_world_ok && lux_surf == surf) {
+						float shade = 1.0f;
 						/*
-						 * World occlusion stops SoftDlights bleeding through
-						 * walls as a torch. Start past the receiving surface
-						 * and ignore hits that land at the bulb (the SoftDlight
-						 * sits just in front of its own wall/floor).
+						 * Soft world occlusion — hard luxel kills looked like
+						 * wall fireflies / triangular blotches. Keep a dim
+						 * bleed so SoftDlights still stop torch-through-walls.
 						 */
 						if (dist > 40.0f) {
 							dl_hit_t occ;
@@ -3645,13 +3640,20 @@ qboolean R_DynLightSoftDlights(const msurface_t *surf, float *blocklights)
 								VectorMA(lux_cache[t * smax + s], 4.0f, dir, start);
 								if (DL_Trace(start, dir, DL_EPS, reach - 20.0f, &occ) &&
 									!occ.sky && !occ.is_entity)
-									continue;
+									shade *= 0.08f;
 							}
 						}
-						if (do_shadow &&
-							DL_EntityBlocksSegment(lux_cache[t * smax + s], light_world))
-							continue;
+						if (do_shadow) {
+							int bi = DL_EntityBlockerIndex(lux_cache[t * smax + s],
+								light_world);
+							if (bi >= 0 &&
+								DL_LocalShadowApplies(&dl_ents[bi], surf, light_world))
+								shade *= 0.12f;
+						}
+						add *= shade;
 					}
+					if (add <= 0.05f)
+						continue;
 					pfBL[0] += add * dl->color[0];
 					pfBL[1] += add * dl->color[1];
 					pfBL[2] += add * dl->color[2];
@@ -3660,6 +3662,51 @@ qboolean R_DynLightSoftDlights(const msurface_t *surf, float *blocklights)
 		}
 	}
 	return true;
+}
+
+/*
+ * Darken baked SoftSunVis luxels when an entity blocks the sun — otherwise
+ * SoftDlights-only occlusion leaves sunlit floors without player/enemy shadows.
+ */
+static void DL_ApplyEntitySunShadows(const msurface_t *surf, float *blocklights)
+{
+	int s, t, smax, tmax, bi;
+	vec3_t sun, origin, toward, normal;
+	float *bl, lum;
+
+	if (!surf || !blocklights || !surf->plane || dl_num_ents < 1)
+		return;
+	if (!dl_entity_shadows || !dl_entity_shadows->integer)
+		return;
+
+	smax = (surf->extents[0] >> 4) + 1;
+	tmax = (surf->extents[1] >> 4) + 1;
+	DL_SunDir(sun);
+	DL_SurfNormal(surf, normal);
+	bl = blocklights;
+	for (t = 0; t < tmax; t++) {
+		for (s = 0; s < smax; s++, bl += 3) {
+			lum = bl[0] + bl[1] + bl[2];
+			if (lum < 24.0f)
+				continue;
+			DL_LuxelOrigin(surf, s, t, origin);
+			VectorMA(origin, DL_EPS * 3.0f, normal, origin);
+			VectorMA(origin, 720.0f, sun, toward);
+			bi = DL_EntityBlockerIndex(origin, toward);
+			if (bi < 0)
+				continue;
+			if (!DL_LocalShadowApplies(&dl_ents[bi], surf, toward))
+				continue;
+			bl[0] *= 0.18f;
+			bl[1] *= 0.18f;
+			bl[2] *= 0.18f;
+		}
+	}
+}
+
+void R_DynLightEntityShadows(const msurface_t *surf, float *blocklights)
+{
+	DL_ApplyEntitySunShadows(surf, blocklights);
 }
 
 static int DL_ThreadCount(int limit)
@@ -3876,8 +3923,6 @@ void R_DynLightPostFrame(void)
 	(void)R_DynLightDrawSunAdd;
 }
 
-#if 0
-
 static qboolean DL_PathTraceFrame(void)
 {
 	int t0, t1;
@@ -3961,7 +4006,6 @@ static qboolean DL_PathTraceFrame(void)
 
 	return true;
 }
-#endif
 
 static void DL_ForceStockLightmaps(void)
 {
@@ -3989,6 +4033,8 @@ qboolean R_DynLightFrame(void)
 {
 	static qboolean warned;
 	static qboolean was_active;
+	static int warned_mode = -1;
+	int mode = dl_mode ? dl_mode->integer : 0;
 
 	if (!R_DynLightEnabled()) {
 		if (was_active) {
@@ -4000,18 +4046,36 @@ qboolean R_DynLightFrame(void)
 	}
 	was_active = true;
 
-	if (!warned) {
-		DL_RunLog("dynlight: active  gpu=%s  scale=%i  skylight=%.2f  lightscale=%.2f  reflect=%.2f\n",
+	/* Path ↔ hybrid switch must drop stale SoftSunVis / path buffers. */
+	if (warned_mode >= 0 && warned_mode != mode) {
+		DL_InvalidateLightmapBakes();
+		dl_lm_algo = 0;
+		dl_first_frame = 1;
+		DL_RunLog("dynlight: mode %i → %i — rebaking\n", warned_mode, mode);
+	}
+
+	if (!warned || warned_mode != mode) {
+		if (mode >= 2)
+			DL_RunLog("dynlight: path trace  gpu=%s  scale=%i  spp=%i  bounce=%i\n",
 #ifdef __APPLE__
-			(dl_gpu && dl_gpu->integer && DL_GPU_Active()) ? "Metal" : "off",
+				(dl_gpu && dl_gpu->integer && DL_GPU_Active()) ? "Metal" : "off",
 #else
-			"off",
+				"off",
 #endif
-			dl_scale ? dl_scale->integer : 0,
-			dl_skylight ? dl_skylight->value : 0.0f,
-			dl_lightscale ? dl_lightscale->value : 0.0f,
-			dl_reflect ? dl_reflect->value : 0.0f);
+				dl_scale ? dl_scale->integer : 0,
+				dl_spp ? dl_spp->integer : 1,
+				dl_bounces ? dl_bounces->integer : 0);
+		else
+			DL_RunLog("dynlight: black hybrid  gpu=%s  scale=%i  reflect=%.2f\n",
+#ifdef __APPLE__
+				(dl_gpu && dl_gpu->integer && DL_GPU_Active()) ? "Metal" : "off",
+#else
+				"off",
+#endif
+				dl_scale ? dl_scale->integer : 0,
+				dl_reflect ? dl_reflect->value : 0.0f);
 		warned = true;
+		warned_mode = mode;
 	}
 
 	if (dl_light_world != r_worldmodel) {
@@ -4032,15 +4096,18 @@ qboolean R_DynLightFrame(void)
 	else
 		dl_num_ents = 0;
 
-	/* After R_PushDlights, before R_DrawWorld — fixture pools on crushed bake */
-	DL_PushEmitDlights();
-
-	/* World entity at origin 0 — SoftDlights subtracts currententity->origin */
+	/* World entity at origin 0 — SoftDlights / path helpers need currententity */
 	{
 		static entity_t dl_worldent;
 		memset(&dl_worldent, 0, sizeof(dl_worldent));
 		currententity = &dl_worldent;
 	}
+
+	if (R_DynLightPathMode())
+		return DL_PathTraceFrame();
+
+	/* After R_PushDlights, before R_DrawWorld — fixture pools on crushed bake */
+	DL_PushEmitDlights();
 
 	DL_UpdateLightmaps();
 	return false;
@@ -4655,17 +4722,17 @@ static int DL_PushHoleFloorDlights(void)
 }
 
 /*
- * SoftSunVis bakes sun into lightmaps; SoftDlights are fixtures + floor pools
- * under ceiling holes (anchored on the floor the sun hits — not player torch).
+ * Hybrid emit: SURF_LIGHT fixture SoftDlights only. Stock projectile/muzzle
+ * dlights arrive via R_PushDlights. No sun/shaft SoftDlights — bake is black.
  */
 static void DL_PushEmitDlights(void)
 {
-	int i, j, added = 0, shafts = 0;
+	int i, j, added = 0;
 	int best[20];
 	float best_score[20];
 	int nbest = 0;
 	const float fix_r = 1.00f, fix_g = 0.38f, fix_b = 0.10f;
-	int fixture_slots = 8;
+	int fixture_slots = 12;
 
 	if (!r_worldmodel)
 		return;
@@ -4716,18 +4783,13 @@ static void DL_PushEmitDlights(void)
 		added++;
 	}
 
-	shafts = DL_PushHoleFloorDlights();
-	shafts += DL_PushPortalShaftHits();
-	added += shafts;
-
 	if (added && r_speeds && r_speeds->integer)
-		Com_Printf("dl emit SoftDlights fix+shaft=%i\n", added);
+		Com_Printf("dl emit SoftDlights fix=%i\n", added);
 	{
 		static int last_logged_fix = -1;
 		if (added && added != last_logged_fix) {
 			last_logged_fix = added;
-			DL_RunLog("dl emit SoftDlights fix=%i shaft=%i (SoftSunVis+hole floors)\n",
-				added - shafts, shafts);
+			DL_RunLog("dl emit SoftDlights fix=%i (black hybrid)\n", added);
 		}
 	}
 }

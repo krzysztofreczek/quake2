@@ -1032,25 +1032,27 @@ static void R_RenderView (refdef_t *fd)
 
 	R_MarkLeaves();	// done here so we know if we're in water
 
-	/* Progressive lightmap bake (never replaces raster world) */
-	R_DynLightFrame();
+	/* Path mode (dl_mode 2) replaces the raster world with Metal/CPU path blit */
+	if (R_DynLightFrame()) {
+		/* world replaced by path tracer */
+	} else {
+		R_DrawWorld();
 
-	R_DrawWorld();
+		R_AddDecals(); //Decals
 
-	R_AddDecals(); //Decals
+		R_DrawEntitiesOnList();
+		
+		R_RenderDlights();
 
-	R_DrawEntitiesOnList();
-	
-	R_RenderDlights();
+		GL_InitArrays();
 
-	GL_InitArrays();
+		if (r_newrefdef.num_particles)
+			R_DrawParticles();
 
-	if (r_newrefdef.num_particles)
-		R_DrawParticles();
+		R_DrawAlphaSurfaces();
 
-	R_DrawAlphaSurfaces();
-
-	R_DynLightPostFrame();
+		R_DynLightPostFrame();
+	}
 
 //	R_PolyBlend();
 
