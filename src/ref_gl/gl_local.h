@@ -370,6 +370,7 @@ void		R_DynLightInit(void);
 void		R_DynLightShutdown(void);
 qboolean	R_DynLightEnabled(void);
 qboolean	R_DynLightActive(void);
+qboolean	R_DynLightPathMode(void);
 qboolean	R_DynLightFrame(void);
 void		R_DynLightPostFrame(void);
 void		R_DynLightDrawReflect(void);

@@ -3184,7 +3184,7 @@ static void DL_BakeSurfacesParallel(msurface_t **list, int count)
 static void DL_UpdateLightmaps(void)
 {
 	int i, budget, scale, baked_surfs, guard, pending;
-	const int ALGO = 121; /* black hybrid: no SoftSunVis; fixtures + stock dlights only */
+	const int ALGO = 122; /* black hybrid: hard SoftDlights occlusion (no shade speckles) */
 	static float prev_reflect = -1.0f;
 	static float prev_focus = -1.0f;
 	static float prev_sun_yaw = -9999.0f;
@@ -3629,11 +3629,10 @@ qboolean R_DynLightSoftDlights(const msurface_t *surf, float *blocklights)
 					g_fade = expf(-5.5f * tnorm * tnorm);
 					add = frad * (8.0f * g_bulb + 0.85f * g_fade);
 					if (add > 0.5f && lux_world_ok && lux_surf == surf) {
-						float shade = 1.0f;
 						/*
-						 * Soft world occlusion — hard luxel kills looked like
-						 * wall fireflies / triangular blotches. Keep a dim
-						 * bleed so SoftDlights still stop torch-through-walls.
+						 * Hard occlusion (skip luxel). Soft shade*=0.08 left
+						 * black-hybrid walls covered in speckled "wallpaper"
+						 * fireflies; hard skip keeps fixture pools clean.
 						 */
 						if (dist > 40.0f) {
 							dl_hit_t occ;
@@ -3645,7 +3644,7 @@ qboolean R_DynLightSoftDlights(const msurface_t *surf, float *blocklights)
 								VectorMA(lux_cache[t * smax + s], 4.0f, dir, start);
 								if (DL_Trace(start, dir, DL_EPS, reach - 20.0f, &occ) &&
 									!occ.sky && !occ.is_entity)
-									shade *= 0.08f;
+									continue;
 							}
 						}
 						if (do_shadow) {
@@ -3653,9 +3652,8 @@ qboolean R_DynLightSoftDlights(const msurface_t *surf, float *blocklights)
 								light_world);
 							if (bi >= 0 &&
 								DL_LocalShadowApplies(&dl_ents[bi], surf, light_world))
-								shade *= 0.12f;
+								continue;
 						}
-						add *= shade;
 					}
 					if (add <= 0.05f)
 						continue;
@@ -3751,6 +3749,7 @@ static void DL_RunWorkers(int mode)
 static void DL_SetupViewRays(void)
 {
 	int scale, max_w, max_h;
+	float aspect;
 	qboolean path_mode, hybrid;
 
 	scale = dl_scale->integer;
@@ -3760,20 +3759,17 @@ static void DL_SetupViewRays(void)
 	path_mode = R_DynLightPathMode();
 	hybrid = (dl_mode && dl_mode->integer == 1);
 	/*
-	 * Lightmap bake uses high scale as a cheaper budget. Path-trace used the
-	 * same cvar and collapsed to 160x128 at "low" — remap so path stays readable.
-	 * Hybrid uses a medium overlay res so GI is visible without full replace.
+	 * Path quality is dl_scale (1=ultra … 8=fast). Remap only the cheapest
+	 * presets so "fast/low" stay playable; do NOT force ultra up to scale 3
+	 * (that + independent max_w/max_h crushed aspect and looked "tilted").
 	 */
 	if (path_mode) {
-		/* Cap for playable framerate on Metal */
-		if (scale < 3)
-			scale = 3;
 		if (scale >= 8)
 			scale = 4;
 		else if (scale >= 6)
 			scale = 3;
-		max_w = 480;
-		max_h = 270;
+		max_w = 960;
+		max_h = 540;
 	} else if (hybrid) {
 		/* Cheap reflection pass resolution */
 		if (scale < 4)
@@ -3789,8 +3785,26 @@ static void DL_SetupViewRays(void)
 	dl_h = r_newrefdef.height / scale;
 	if (dl_w < 40) dl_w = 40;
 	if (dl_h < 22) dl_h = 22;
-	if (dl_w > max_w) dl_w = max_w;
-	if (dl_h > max_h) dl_h = max_h;
+
+	/* Keep framebuffer aspect = window aspect when hitting max bounds. */
+	aspect = (float)r_newrefdef.width / (float)(r_newrefdef.height > 0 ? r_newrefdef.height : 1);
+	if (aspect < 0.25f) aspect = 0.25f;
+	if (aspect > 4.0f) aspect = 4.0f;
+	if (dl_w > max_w) {
+		dl_w = max_w;
+		dl_h = (int)((float)dl_w / aspect + 0.5f);
+	}
+	if (dl_h > max_h) {
+		dl_h = max_h;
+		dl_w = (int)((float)dl_h * aspect + 0.5f);
+	}
+	if (dl_w > max_w) {
+		dl_w = max_w;
+		dl_h = (int)((float)dl_w / aspect + 0.5f);
+	}
+	if (dl_w < 40) dl_w = 40;
+	if (dl_h < 22) dl_h = 22;
+
 	dl_tanx = tanf(r_newrefdef.fov_x * M_PI_DIV_360);
 	dl_tany = tanf(r_newrefdef.fov_y * M_PI_DIV_360);
 	dl_frame_seed += 113;
