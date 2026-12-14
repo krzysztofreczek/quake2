@@ -226,6 +226,8 @@ static void R_BlendLightmaps (qboolean isWorldModel)
 	if ( gl_dynamic->integer )
 	{
 		LM_InitBlock();
+		/* Gaps between packed surfaces must not keep last frame's texels. */
+		memset( gl_lms.lightmap_buffer, 0, sizeof( gl_lms.lightmap_buffer ) );
 
 		GL_Bind( gl_state.lightmap_textures+0 );
 
@@ -1459,6 +1461,8 @@ void GL_BeginBuildingLightmaps (void) //(model_t *m)
 	unsigned		dummy[128*128];
 
 	memset( gl_lms.allocated, 0, sizeof(gl_lms.allocated) );
+	memset( dummy, 0, sizeof( dummy ) );
+	memset( gl_lms.lightmap_buffer, 0, sizeof( gl_lms.lightmap_buffer ) );
 
 	r_framecount = 1;		// no dlightcache
 
