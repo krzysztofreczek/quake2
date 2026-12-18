@@ -377,6 +377,7 @@ void		R_DynLightSpotOverlay(void);
 qboolean	R_HiresLightBind(const msurface_t *surf, int *texnum);
 void		R_HiresLightTexCoord(const msurface_t *surf, const float *xyz, float *s, float *t);
 qboolean	R_HiresLightEnv(qboolean overbright);
+qboolean	R_HiresLightSample(const msurface_t *surf, int ds, int dt, vec3_t color);
 void		R_DynLightPostFrame(void);
 void		R_DynLightDrawReflect(void);
 qboolean	R_DynLightPending(void);

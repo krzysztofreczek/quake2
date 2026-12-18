@@ -5601,6 +5601,34 @@ void R_HiresLightTexCoord(const msurface_t *surf, const float *xyz, float *s, fl
 	*t = (sl->t + 1.0f + wt / (float)HRL_STEP + 0.5f) / (float)HRL_PAGE;
 }
 
+/* Baked shade under a prop or the weapon. Byte 64 is about full texture light. */
+qboolean R_HiresLightSample(const msurface_t *surf, int ds, int dt, vec3_t color)
+{
+	int idx, si, ti;
+	hrl_slot_t *sl;
+	byte *p;
+	float c, f;
+	if (!hrl_slot || !surf || !r_worldmodel || !color)
+		return false;
+	idx = (int)(surf - r_worldmodel->surfaces);
+	if (idx < 0 || idx >= hrl_nslots)
+		return false;
+	sl = &hrl_slot[idx];
+	if (sl->page < 0 || !sl->live)
+		return false;
+	si = ds / HRL_STEP;
+	ti = dt / HRL_STEP;
+	p = HRL_Texel(sl, si, ti);
+	if (!p || p[3] == 0)
+		return false;
+	c = p[3] / 255.0f;
+	f = c * c * (3.0f - 2.0f * c);
+	color[0] = (p[0] / 255.0f) * 4.0f * f;
+	color[1] = (p[1] / 255.0f) * 4.0f * f;
+	color[2] = (p[2] / 255.0f) * 4.0f * f;
+	return true;
+}
+
 #ifndef GL_COMBINE
 #define GL_COMBINE			0x8570
 #define GL_COMBINE_RGB			0x8571
@@ -5889,6 +5917,26 @@ static qboolean HRL_CommitFace(msurface_t *surf, hrl_slot_t *sl)
 	for (i = 0; i < n; i++)
 		comp[i] = -1;
 	{
+		/* Texels outside the polygon sit on the lightmap rectangle and
+		 * sample the wrong side of a corner. Drop them before the bands. */
+		byte *inside = (byte *)calloc((size_t)n, 1);
+		if (inside) {
+			for (y = 0; y < h; y++) {
+				for (x = 0; x < w; x++) {
+					vec3_t pos, normal;
+					int bi = y * w + x;
+					if (HRL_TexelPos(surf, x, y, pos, normal) && DL_PointInPoly(surf, pos))
+						inside[bi] = 1;
+					else {
+						float *c = hrl_bake_rgb + bi * 3;
+						c[0] = c[1] = c[2] = 0;
+					}
+				}
+			}
+			free(inside);
+		}
+	}
+	{
 		/* Blur before the bands so one-sample noise does not become a speckle. */
 		float *lum = (float *)malloc((size_t)n * sizeof(float));
 		float *blur = (float *)malloc((size_t)n * sizeof(float));
@@ -5977,22 +6025,171 @@ static qboolean HRL_CommitFace(msurface_t *surf, hrl_slot_t *sl)
 			}
 		}
 	}
-	for (y = 0; y < h; y++) {
-		for (x = 0; x < w; x++) {
-			byte *p = HRL_Texel(sl, x, y);
-			int cid;
-			if (!p)
-				continue;
-			cid = comp[y * w + x];
-			if (cid < 0 || cnt[cid] < 1) {
-				p[0] = p[1] = p[2] = p[3] = 0;
-				continue;
+	{
+		/* Dark shade is one smooth field. Bright bands keep their edges. */
+		float *box = (float *)calloc((size_t)n * 3, sizeof(float));
+		float *tmp3 = (float *)calloc((size_t)n * 3, sizeof(float));
+		const int dr = 8;
+		if (box && tmp3) {
+			for (y = 0; y < h; y++) {
+				for (x = 0; x < w; x++) {
+					float acc[3];
+					int k, nb = 0;
+					acc[0] = acc[1] = acc[2] = 0;
+					for (k = -dr; k <= dr; k++) {
+						int xx = x + k;
+						const float *c;
+						if (xx < 0 || xx >= w)
+							continue;
+						c = hrl_bake_rgb + (y * w + xx) * 3;
+						if ((c[0] + c[1] + c[2]) * exposure >= 0.45f)
+							continue;
+						acc[0] += c[0];
+						acc[1] += c[1];
+						acc[2] += c[2];
+						nb++;
+					}
+					if (nb) {
+						tmp3[(y * w + x) * 3 + 0] = acc[0] / (float)nb;
+						tmp3[(y * w + x) * 3 + 1] = acc[1] / (float)nb;
+						tmp3[(y * w + x) * 3 + 2] = acc[2] / (float)nb;
+					}
+				}
 			}
-			p[0] = (byte)HRL_Chan(sum[cid * 3 + 0] / (float)cnt[cid] * exposure);
-			p[1] = (byte)HRL_Chan(sum[cid * 3 + 1] / (float)cnt[cid] * exposure);
-			p[2] = (byte)HRL_Chan(sum[cid * 3 + 2] / (float)cnt[cid] * exposure);
-			p[3] = 255;
+			for (x = 0; x < w; x++) {
+				for (y = 0; y < h; y++) {
+					float acc[3];
+					int k, nb = 0;
+					acc[0] = acc[1] = acc[2] = 0;
+					for (k = -dr; k <= dr; k++) {
+						int yy = y + k;
+						const float *c;
+						if (yy < 0 || yy >= h)
+							continue;
+						c = tmp3 + (yy * w + x) * 3;
+						acc[0] += c[0];
+						acc[1] += c[1];
+						acc[2] += c[2];
+						nb++;
+					}
+					if (nb) {
+						box[(y * w + x) * 3 + 0] = acc[0] / (float)nb;
+						box[(y * w + x) * 3 + 1] = acc[1] / (float)nb;
+						box[(y * w + x) * 3 + 2] = acc[2] / (float)nb;
+					}
+				}
+			}
 		}
+		for (y = 0; y < h; y++) {
+			for (x = 0; x < w; x++) {
+				byte *p = HRL_Texel(sl, x, y);
+				int cid, bi;
+				const float *dark;
+				if (!p)
+					continue;
+				bi = y * w + x;
+				cid = comp[bi];
+				if (band[bi] <= 1 && box) {
+					dark = box + bi * 3;
+					if ((dark[0] + dark[1] + dark[2]) * exposure < 0.05f) {
+						p[0] = p[1] = p[2] = p[3] = 0;
+						continue;
+					}
+					p[0] = (byte)HRL_Chan(dark[0] * exposure);
+					p[1] = (byte)HRL_Chan(dark[1] * exposure);
+					p[2] = (byte)HRL_Chan(dark[2] * exposure);
+					p[3] = 255;
+					continue;
+				}
+				if (cid < 0 || cnt[cid] < 1) {
+					p[0] = p[1] = p[2] = p[3] = 0;
+					continue;
+				}
+				p[0] = (byte)HRL_Chan(sum[cid * 3 + 0] / (float)cnt[cid] * exposure);
+				p[1] = (byte)HRL_Chan(sum[cid * 3 + 1] / (float)cnt[cid] * exposure);
+				p[2] = (byte)HRL_Chan(sum[cid * 3 + 2] / (float)cnt[cid] * exposure);
+				p[3] = 255;
+			}
+		}
+		/* Corners of the lightmap rectangle are off the polygon. Copy the face. */
+		for (y = 0; y < h; y++) {
+			for (x = 0; x < w; x++) {
+				vec3_t pos, normal;
+				byte *p;
+				int rads, found;
+				if (!HRL_TexelPos(surf, x, y, pos, normal) || DL_PointInPoly(surf, pos))
+					continue;
+				p = HRL_Texel(sl, x, y);
+				if (!p)
+					continue;
+				found = 0;
+				for (rads = 1; rads <= 4 && !found; rads++) {
+					int dy, dx;
+					for (dy = -rads; dy <= rads && !found; dy++) {
+						for (dx = -rads; dx <= rads; dx++) {
+							vec3_t p2, n2;
+							byte *src;
+							int xx = x + dx, yy = y + dy;
+							if (xx < 0 || yy < 0 || xx >= w || yy >= h)
+								continue;
+							if (!HRL_TexelPos(surf, xx, yy, p2, n2) || !DL_PointInPoly(surf, p2))
+								continue;
+							src = HRL_Texel(sl, xx, yy);
+							if (!src)
+								continue;
+							memcpy(p, src, 4);
+							found = 1;
+							break;
+						}
+					}
+				}
+			}
+		}
+		/* A lone texel on a shade edge takes the color its neighbors share. */
+		{
+			byte *snap = (byte *)malloc((size_t)n * 4);
+			if (snap) {
+				for (y = 0; y < h; y++) {
+					for (x = 0; x < w; x++) {
+						byte *p = HRL_Texel(sl, x, y);
+						if (p)
+							memcpy(snap + (y * w + x) * 4, p, 4);
+					}
+				}
+				for (y = 0; y < h; y++) {
+					for (x = 0; x < w; x++) {
+						byte nbr[4][4];
+						int nn = 0, dir, bi = y * w + x;
+						byte *p = HRL_Texel(sl, x, y);
+						static const int ox[4] = { 1, -1, 0, 0 };
+						static const int oy[4] = { 0, 0, 1, -1 };
+						if (!p)
+							continue;
+						for (dir = 0; dir < 4; dir++) {
+							int xx = x + ox[dir], yy = y + oy[dir];
+							if (xx < 0 || yy < 0 || xx >= w || yy >= h)
+								continue;
+							memcpy(nbr[nn], snap + (yy * w + xx) * 4, 4);
+							nn++;
+						}
+						for (dir = 0; dir < nn; dir++) {
+							int same = 0, k;
+							for (k = 0; k < nn; k++) {
+								if (!memcmp(nbr[k], nbr[dir], 4))
+									same++;
+							}
+							if (same >= 3 && memcmp(snap + bi * 4, nbr[dir], 4)) {
+								memcpy(p, nbr[dir], 4);
+								break;
+							}
+						}
+					}
+				}
+				free(snap);
+			}
+		}
+		free(box);
+		free(tmp3);
 	}
 	sl->live = true;
 	HRL_Upload(surf);
@@ -6010,12 +6207,10 @@ static qboolean HRL_CommitFace(msurface_t *surf, hrl_slot_t *sl)
  */
 static qboolean HRL_BakeFrame(void)
 {
-	int budget, n, i, guard;
+	int budget, n, i;
 	int first, nsurf;
 	float sky, scale;
 	float *pn, *out;
-	msurface_t *surf;
-	hrl_slot_t *sl;
 
 	if (!r_worldmodel)
 		return false;
@@ -6040,56 +6235,27 @@ static qboolean HRL_BakeFrame(void)
 	sky = dl_skylight ? dl_skylight->value : 2.4f;
 	scale = dl_lightscale ? dl_lightscale->value : 1.55f;
 
-	/* Finish the face already in progress, otherwise a visible one. */
-	surf = NULL;
-	sl = NULL;
-	if (hrl_bake_rgb) {
-		surf = r_worldmodel->surfaces + hrl_bake_idx;
-		sl = HRL_Slot(surf);
-	}
-	if (!surf) {
-		for (guard = 0; guard < 2 && !surf; guard++) {
-			for (i = 0; i < nsurf; i++) {
-				int rel = hrl_bake_idx - first;
-				int idx;
-				if (rel < 0)
-					rel = 0;
-				idx = first + (rel + i) % nsurf;
-				msurface_t *cand;
-				if (idx < 0 || idx >= hrl_nslots || hrl_bake_mark[idx])
-					continue;
-				cand = r_worldmodel->surfaces + idx;
-				if (guard == 0 && cand->visframe != r_framecount
-					&& cand->visframe != r_framecount - 1)
-					continue;
-				hrl_bake_idx = idx;
-				sl = HRL_Slot(cand);
-				if (!sl) {
-					hrl_bake_mark[idx] = 1;
-					continue;
-				}
-				surf = cand;
-				hrl_bake_si = 0;
-				hrl_bake_ti = 0;
-				free(hrl_bake_rgb);
-				hrl_bake_rgb = (float *)calloc((size_t)sl->w * (size_t)sl->h * 3, sizeof(float));
-				if (!hrl_bake_rgb)
-					return false;
-				break;
-			}
-		}
-	}
-	if (!surf || !sl || !hrl_bake_rgb) {
-		hrl_bake_done = true;
-		DL_RunLog("dl shade: baked %i faces\n", hrl_bake_faces);
-		return true;
-	}
-
-	budget = 24576;
+	/*
+	 * Many faces share one GPU run. Small faces were a dispatch each,
+	 * which is why the map filled a room at a time.
+	 */
+	budget = 98304;
 	pn = (float *)malloc((size_t)budget * 6 * sizeof(float));
 	out = (float *)malloc((size_t)budget * 3 * sizeof(float));
 	{
-		int *at = (int *)malloc((size_t)budget * 2 * sizeof(int));
+		enum { HRL_JOBS = 96 };
+		struct {
+			msurface_t *surf;
+			hrl_slot_t *sl;
+			int idx;
+			float *rgb;
+			int si, ti, w;
+			qboolean done;
+		} job[HRL_JOBS];
+		int *at = (int *)malloc((size_t)budget * 3 * sizeof(int));
+		int nj = 0, scan, keep_si = 0, keep_ti = 0;
+		qboolean continued = false;
+
 		if (!pn || !out || !at) {
 			free(pn);
 			free(out);
@@ -6097,45 +6263,140 @@ static qboolean HRL_BakeFrame(void)
 			return false;
 		}
 		n = 0;
-		while (n < budget && hrl_bake_ti < sl->h) {
-			vec3_t pos, normal;
-			if (HRL_TexelPos(surf, hrl_bake_si, hrl_bake_ti, pos, normal)) {
-				float *d = pn + n * 6;
-				d[0] = pos[0]; d[1] = pos[1]; d[2] = pos[2];
-				d[3] = normal[0]; d[4] = normal[1]; d[5] = normal[2];
-				at[n * 2] = hrl_bake_si;
-				at[n * 2 + 1] = hrl_bake_ti;
-				n++;
-			}
-			if (++hrl_bake_si >= sl->w) {
-				hrl_bake_si = 0;
-				hrl_bake_ti++;
+		scan = hrl_bake_idx;
+		if (hrl_bake_rgb && hrl_bake_idx >= 0 && hrl_bake_idx < hrl_nslots) {
+			job[0].surf = r_worldmodel->surfaces + hrl_bake_idx;
+			job[0].sl = HRL_Slot(job[0].surf);
+			job[0].idx = hrl_bake_idx;
+			job[0].rgb = hrl_bake_rgb;
+			job[0].si = hrl_bake_si;
+			job[0].ti = hrl_bake_ti;
+			job[0].w = job[0].sl ? job[0].sl->w : 0;
+			job[0].done = false;
+			if (job[0].sl) {
+				nj = 1;
+				continued = true;
+				keep_si = hrl_bake_si;
+				keep_ti = hrl_bake_ti;
 			}
 		}
-		if (n > 0 && !DL_GPU_BakeLuxels(n, pn, sky, scale, 1.0f / 48.0f, 4, 1u, out)) {
+		while (n < budget && nj < HRL_JOBS) {
+			int j = nj - 1;
+			if (nj == 0 || job[j].done) {
+				int idx = -1;
+				hrl_slot_t *nsl = NULL;
+				msurface_t *cand = NULL;
+				while (scan < first + nsurf) {
+					idx = scan++;
+					if (idx < 0 || idx >= hrl_nslots)
+						continue;
+					if (hrl_bake_mark[idx])
+						continue;
+					if (continued && idx == hrl_bake_idx)
+						continue;
+					cand = r_worldmodel->surfaces + idx;
+					nsl = HRL_Slot(cand);
+					if (!nsl) {
+						hrl_bake_mark[idx] = 1;
+						cand = NULL;
+						continue;
+					}
+					break;
+				}
+				if (!cand || !nsl)
+					break;
+				hrl_bake_mark[idx] = 1;
+				job[nj].surf = cand;
+				job[nj].sl = nsl;
+				job[nj].idx = idx;
+				job[nj].si = 0;
+				job[nj].ti = 0;
+				job[nj].w = nsl->w;
+				job[nj].done = false;
+				job[nj].rgb = (float *)calloc((size_t)nsl->w * (size_t)nsl->h * 3, sizeof(float));
+				if (!job[nj].rgb) {
+					hrl_bake_mark[idx] = 0;
+					break;
+				}
+				nj++;
+				j = nj - 1;
+			}
+			while (n < budget && job[j].ti < job[j].sl->h) {
+				vec3_t pos, normal;
+				if (HRL_TexelPos(job[j].surf, job[j].si, job[j].ti, pos, normal)
+					&& DL_PointInPoly(job[j].surf, pos)) {
+					float *d = pn + n * 6;
+					d[0] = pos[0]; d[1] = pos[1]; d[2] = pos[2];
+					d[3] = normal[0]; d[4] = normal[1]; d[5] = normal[2];
+					at[n * 3] = j;
+					at[n * 3 + 1] = job[j].si;
+					at[n * 3 + 2] = job[j].ti;
+					n++;
+				}
+				if (++job[j].si >= job[j].w) {
+					job[j].si = 0;
+					job[j].ti++;
+				}
+			}
+			if (job[j].ti >= job[j].sl->h)
+				job[j].done = true;
+			else
+				break;
+		}
+		if (n > 0 && !DL_GPU_BakeLuxels(n, pn, sky, scale, 1.0f / 48.0f, 2, 1u, out)) {
+			for (i = 0; i < nj; i++) {
+				if (!(continued && i == 0)) {
+					if (job[i].idx >= 0 && job[i].idx < hrl_nslots)
+						hrl_bake_mark[job[i].idx] = 0;
+					free(job[i].rgb);
+				}
+			}
+			if (continued) {
+				hrl_bake_si = keep_si;
+				hrl_bake_ti = keep_ti;
+			}
 			free(pn);
 			free(out);
 			free(at);
 			return false;
 		}
 		for (i = 0; i < n; i++) {
-			float *dst = hrl_bake_rgb + ((size_t)at[i * 2 + 1] * (size_t)sl->w + (size_t)at[i * 2]) * 3;
+			int j = at[i * 3];
+			float *dst = job[j].rgb + ((size_t)at[i * 3 + 2] * (size_t)job[j].w + (size_t)at[i * 3 + 1]) * 3;
 			dst[0] = out[i * 3 + 0];
 			dst[1] = out[i * 3 + 1];
 			dst[2] = out[i * 3 + 2];
 		}
+		hrl_bake_rgb = NULL;
+		for (i = 0; i < nj; i++) {
+			if (!job[i].done) {
+				hrl_bake_rgb = job[i].rgb;
+				hrl_bake_idx = job[i].idx;
+				hrl_bake_si = job[i].si;
+				hrl_bake_ti = job[i].ti;
+				continue;
+			}
+			hrl_bake_rgb = job[i].rgb;
+			if (HRL_CommitFace(job[i].surf, job[i].sl)) {
+				hrl_bake_faces++;
+				if (hrl_bake_faces == 1 || (hrl_bake_faces % 400) == 0)
+					DL_RunLog("dl shade: %i/%i faces\n", hrl_bake_faces, nsurf);
+			}
+			if (hrl_bake_rgb == job[i].rgb)
+				hrl_bake_rgb = NULL;
+			free(job[i].rgb);
+			if (job[i].idx >= scan)
+				scan = job[i].idx + 1;
+		}
+		if (!hrl_bake_rgb)
+			hrl_bake_idx = scan;
 		free(pn);
 		free(out);
 		free(at);
-	}
-	if (hrl_bake_ti >= sl->h && HRL_CommitFace(surf, sl)) {
-		if (hrl_bake_idx >= 0 && hrl_bake_idx < hrl_nslots)
-			hrl_bake_mark[hrl_bake_idx] = 1;
-		free(hrl_bake_rgb);
-		hrl_bake_rgb = NULL;
-		hrl_bake_faces++;
-		if (hrl_bake_faces == 1 || (hrl_bake_faces % 200) == 0)
-			DL_RunLog("dl shade: %i/%i faces\n", hrl_bake_faces, nsurf);
+		if (nj == 0) {
+			hrl_bake_done = true;
+			DL_RunLog("dl shade: baked %i faces\n", hrl_bake_faces);
+		}
 	}
 	return true;
 }
@@ -6416,6 +6677,14 @@ qboolean R_HiresLightEnv(qboolean overbright)
 	(void)overbright;
 	return false;
 }
+qboolean R_HiresLightSample(const msurface_t *surf, int ds, int dt, vec3_t color)
+{
+	(void)surf;
+	(void)ds;
+	(void)dt;
+	(void)color;
+	return false;
+}
 #endif
 
 static int DL_PushRayDlights(void)
@@ -6689,6 +6958,12 @@ void R_DynLightPointOnSurf(const msurface_t *surf, int ds, int dt, vec3_t color)
 		color[0] = base[0] * ONEDIV255;
 		color[1] = base[1] * ONEDIV255;
 		color[2] = base[2] * ONEDIV255;
+	}
+	/* Baked wall shade, so props and the weapon match the floor under them. */
+	{
+		vec3_t hrl;
+		if (R_HiresLightSample(surf, ds, dt, hrl))
+			VectorCopy(hrl, color);
 	}
 
 	/*
