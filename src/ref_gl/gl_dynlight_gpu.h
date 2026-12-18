@@ -22,7 +22,7 @@ qboolean	DL_GPU_EnsureWorld(void);
 qboolean	DL_GPU_PathTrace(int w, int h, float tanx, float tany,
 	const float origin[3], const float forward[3], const float left[3], const float up[3],
 	float skylight, float lightscale, int bounces, int spp, unsigned seed,
-	float *outRGB, float *outZ);
+	float *outRGB, float *outZ, qboolean with_entities);
 
 /*
  * Bake lighting for luxels. posNormal is count*6 (pos.xyz, n.xyz).

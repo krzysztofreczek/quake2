@@ -645,6 +645,8 @@ static void GL_RenderLightmappedPoly( msurface_t *surf )
 	image_t *image = R_TextureAnimation( surf->texinfo );
 	qboolean is_dynamic = false;
 	unsigned lmtex = surf->lightmaptexturenum;
+	int hrl_tex = 0;
+	qboolean hrl = false;
 	float scroll = 0;
 
 	for ( map = 0; map < MAXLIGHTMAPS && surf->styles[map] != 255; map++ )
@@ -702,7 +704,12 @@ dynamic:
 	c_brush_polys++;
 
 	GL_MBind(0, image->texnum);
-	GL_MBind(1, gl_state.lightmap_textures + lmtex);
+	hrl = R_HiresLightBind(surf, &hrl_tex);
+	if (hrl) {
+		GL_MBind(1, hrl_tex);
+		R_HiresLightEnv(true);
+	} else
+		GL_MBind(1, gl_state.lightmap_textures + lmtex);
 
 	if (surf->texinfo->flags & SURF_FLOWING)
 	{
@@ -719,11 +726,20 @@ dynamic:
 		qglBegin (GL_POLYGON);
 		for (i=0 ; i< nv; i++, v+= VERTEXSIZE)
 		{
+			float hs, ht;
 			qglMTexCoord2fSGIS(QGL_TEXTURE0, v[3] + scroll, v[4]);
-			qglMTexCoord2fSGIS(QGL_TEXTURE1, v[5], v[6]);
+			if (hrl) {
+				R_HiresLightTexCoord(surf, v, &hs, &ht);
+				qglMTexCoord2fSGIS(QGL_TEXTURE1, hs, ht);
+			} else {
+				qglMTexCoord2fSGIS(QGL_TEXTURE1, v[5], v[6]);
+			}
 			qglVertex3fv (v);
 		}
 		qglEnd ();
+
+		if (hrl)
+			R_HiresLightEnv(false);
 
 		if (gl_watercaustics->integer && (surf->flags & SURF_UNDERWATER) /*&& !(image->flags & IT_TRANS)*/)
 			EmitCausticPolys(surf->polys);

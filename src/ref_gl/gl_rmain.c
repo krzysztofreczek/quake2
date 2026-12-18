@@ -1037,6 +1037,7 @@ static void R_RenderView (refdef_t *fd)
 		/* world replaced by path tracer */
 	} else {
 		R_DrawWorld();
+		R_DynLightSpotOverlay();
 
 		R_AddDecals(); //Decals
 
@@ -1196,6 +1197,7 @@ R_RenderFrame
 void R_RenderFrame (refdef_t *fd)
 {
 	R_RenderView( fd );
+	R_DynLightGrabCompare();
 	R_SetLightLevel ();
 
 	if (gl_motionblur->integer && gl_state.tex_rectangle)

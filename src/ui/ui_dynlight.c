@@ -228,7 +228,7 @@ static void DL_MenuInit(void)
 	s_dl_mode_box.generic.name = "lighting";
 	s_dl_mode_box.generic.callback = DL_ModeFunc;
 	s_dl_mode_box.itemnames = mode_names;
-	s_dl_mode_box.generic.statusbar = "hybrid=black world+fixtures/projectiles; path=fullscreen raytrace";
+	s_dl_mode_box.generic.statusbar = "hybrid=black world, fixtures, projectiles, sky rays as dlights; path=fullscreen raytrace";
 
 	s_dl_quality_box.generic.type = MTYPE_SPINCONTROL;
 	s_dl_quality_box.generic.x = 0;
@@ -254,7 +254,7 @@ static void DL_MenuInit(void)
 	s_dl_skylight_slider.generic.callback = DL_SkylightFunc;
 	s_dl_skylight_slider.minvalue = 0;
 	s_dl_skylight_slider.maxvalue = 50;
-	s_dl_skylight_slider.generic.statusbar = "Path-trace sky intensity (unused in black hybrid)";
+	s_dl_skylight_slider.generic.statusbar = "Sky rays in hybrid and path trace; 0 disables hybrid sky pools";
 
 	s_dl_reflect_slider.generic.type = MTYPE_SLIDER;
 	s_dl_reflect_slider.generic.x = 0;

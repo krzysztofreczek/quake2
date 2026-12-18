@@ -87,6 +87,7 @@ static cvar_t	*dl_accum;
 static cvar_t	*dl_exposure;
 static cvar_t	*dl_lightscale;
 static cvar_t	*dl_skylight;
+static cvar_t	*dl_compare;
 static cvar_t	*dl_sun_yaw;	/* degrees: 0=+X, 90=+Y */
 static cvar_t	*dl_sun_pitch;	/* degrees: 90=zenith, 0=horizon */
 static cvar_t	*dl_reflect;
@@ -121,6 +122,7 @@ static int			dl_num_lights;
 static float		dl_light_sum;
 static dl_light_t	dl_skylights[DL_MAX_LIGHTS];
 static int			dl_num_skylights;
+static int			dl_sky_plane_tests;
 static const bspModel_t	*dl_light_world;
 
 /* Instant-radiosity style VPLs: portal/sun rays → SoftDlight pools */
@@ -414,6 +416,54 @@ static qboolean DL_IntersectSurf(const msurface_t *surf, const vec3_t o, const v
 		return false;
 	if (!surf->polys)
 		return false;
+
+	/*
+	 * Sky portals are wound either way. The path tracer treats a ray that
+	 * leaves through one as sky; a front-only test misses the hole and the
+	 * walls around it stay black.
+	 */
+	if (surf->texinfo->flags & SURF_SKY) {
+		vec3_t pn;
+		VectorCopy(surf->plane->normal, pn);
+		denom = DotProduct(d, pn);
+		if (fabsf(denom) < 1e-5f)
+			return false;
+		t = (surf->plane->dist - DotProduct(o, pn)) / denom;
+		if (t < tmin || t > tmax)
+			return false;
+		dl_sky_plane_tests++;
+		VectorMA(o, t, d, p);
+		if (!DL_PointInPoly(surf, p)) {
+			/* Sky polys are often a loose fan. Accept a hit inside the
+			 * vertex bounds so a portal the camera can see still counts. */
+			const glpoly_t *poly = surf->polys;
+			vec3_t mins, maxs;
+			int vi;
+			if (!poly || poly->numverts < 3)
+				return false;
+			VectorCopy(poly->verts[0], mins);
+			VectorCopy(poly->verts[0], maxs);
+			for (vi = 1; vi < poly->numverts; vi++) {
+				int ax;
+				for (ax = 0; ax < 3; ax++) {
+					if (poly->verts[vi][ax] < mins[ax])
+						mins[ax] = poly->verts[vi][ax];
+					if (poly->verts[vi][ax] > maxs[ax])
+						maxs[ax] = poly->verts[vi][ax];
+				}
+			}
+			if (p[0] < mins[0] - 8.0f || p[0] > maxs[0] + 8.0f ||
+				p[1] < mins[1] - 8.0f || p[1] > maxs[1] + 8.0f ||
+				p[2] < mins[2] - 8.0f || p[2] > maxs[2] + 8.0f)
+				return false;
+		}
+		DL_SurfNormal(surf, n);
+		if (DotProduct(d, n) > 0.0f)
+			VectorNegate(n, n);
+		*t_out = t;
+		VectorCopy(p, pos);
+		return true;
+	}
 
 	DL_SurfNormal(surf, n);
 	denom = DotProduct(d, n);
@@ -3994,7 +4044,7 @@ static qboolean DL_PathTraceFrame(void)
 			dl_bounces ? dl_bounces->integer : 0,
 			spp,
 			dl_frame_seed,
-			dl_frame_buf, dl_zeye);
+			dl_frame_buf, dl_zeye, true);
 	}
 #endif
 	if (!used_gpu)
@@ -4079,6 +4129,11 @@ static void DL_ForceStockLightmaps(void)
 }
 
 static void DL_PushEmitDlights(void);
+#ifdef __APPLE__
+static void HRL_BakeReset(void);
+static qboolean HRL_BakeFrame(void);
+static qboolean DL_PushGpuSpots(void);
+#endif
 
 qboolean R_DynLightFrame(void)
 {
@@ -4102,6 +4157,9 @@ qboolean R_DynLightFrame(void)
 		DL_InvalidateLightmapBakes();
 		dl_lm_algo = 0;
 		dl_first_frame = 1;
+#ifdef __APPLE__
+		HRL_BakeReset();
+#endif
 		DL_RunLog("dynlight: mode %i → %i — rebaking\n", warned_mode, mode);
 	}
 
@@ -4139,6 +4197,7 @@ qboolean R_DynLightFrame(void)
 		DL_ResetReflectAtlasPages();
 #ifdef __APPLE__
 		DL_GPU_InvalidateWorld();
+		HRL_BakeReset();
 #endif
 	}
 
@@ -4162,6 +4221,11 @@ qboolean R_DynLightFrame(void)
 	DL_PushEmitDlights();
 
 	DL_UpdateLightmaps();
+#ifdef __APPLE__
+	/* Baked shade regions replace the per-frame camera grid. */
+	if (dl_gpu && dl_gpu->integer && DL_GPU_Active() && !HRL_BakeFrame())
+		DL_PushGpuSpots();
+#endif
 	return false;
 }
 
@@ -4774,8 +4838,1668 @@ static int DL_PushHoleFloorDlights(void)
 }
 
 /*
- * Hybrid emit: SURF_LIGHT fixture SoftDlights only. Stock projectile/muzzle
- * dlights arrive via R_PushDlights. No sun/shaft SoftDlights — bake is black.
+ * Hybrid: path-trace sky test, projectile dlight on the surface that passed.
+ * The GPU path tracer lights a wall when a ray from that wall reaches the
+ * sun or the sky (skyNee). Those hits get the same MarkLights → SoftDlights
+ * path as a projectile, so the spot brightens. Sealed faces stay black.
+ * The bulb sits just off the face, never on the player.
+ * dl_skylight <= 0 leaves hybrid as fixtures + projectiles only.
+ */
+#define DL_RAY_DL_RADIUS	320.0f
+#define DL_RAY_DL_MAX		16
+#define DL_RAY_MERGE		72.0f
+
+static int		dl_ray_pushed;
+static int		dl_ray_sky_seen;
+static vec3_t	dl_ray_origins[DL_RAY_DL_MAX];
+
+static qboolean DL_RayNearExisting(const vec3_t pos)
+{
+	int i;
+
+	for (i = 0; i < dl_ray_pushed; i++) {
+		vec3_t d;
+		VectorSubtract(pos, dl_ray_origins[i], d);
+		if (DotProduct(d, d) < DL_RAY_MERGE * DL_RAY_MERGE)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Same escape test as the path tracer's skyNee: sun, straight up, and a
+ * small sun cone. Any one open ray means this spot is lit in path mode.
+ */
+static qboolean DL_PathSkyLights(const vec3_t pos, const vec3_t normal)
+{
+	vec3_t sun, origin, dir;
+	dl_hit_t h;
+	int i;
+
+	DL_SunDir(sun);
+	VectorMA(pos, 1.5f, normal, origin);
+	for (i = 0; i < 8; i++) {
+		float nd;
+
+		if (i == 0) {
+			/* The opening this face is looking at. */
+			VectorCopy(normal, dir);
+		} else if (i == 1) {
+			dir[0] = normal[0] * 0.55f + sun[0];
+			dir[1] = normal[1] * 0.55f + sun[1];
+			dir[2] = normal[2] * 0.55f + sun[2];
+		} else if (i == 2) {
+			dir[0] = normal[0] * 0.45f;
+			dir[1] = normal[1] * 0.45f;
+			dir[2] = normal[2] * 0.45f + 1.0f;
+		} else if (i == 3) {
+			VectorCopy(sun, dir);
+		} else if (i == 4) {
+			VectorSet(dir, 0.0f, 0.0f, 1.0f);
+		} else if (i == 5) {
+			dir[0] = sun[0] + 0.08f;
+			dir[1] = sun[1];
+			dir[2] = sun[2];
+		} else if (i == 6) {
+			dir[0] = sun[0] - 0.06f;
+			dir[1] = sun[1] + 0.05f;
+			dir[2] = sun[2];
+		} else {
+			VectorSet(dir, 0.40f, 0.0f, 0.85f);
+		}
+		VectorNormalize(dir);
+		nd = DotProduct(normal, dir);
+		if (nd <= 0.05f)
+			continue;
+		if (!DL_Trace(origin, dir, DL_EPS, DL_MAX_DIST, &h) || h.sky)
+			return true;
+	}
+	return false;
+}
+
+static qboolean DL_PushRayHit(const dl_hit_t *hit, const vec3_t rayDir, qboolean from_sky)
+{
+	vec3_t pos;
+	float nd;
+
+	if (dl_ray_pushed >= DL_RAY_DL_MAX)
+		return false;
+	if (r_newrefdef.num_dlights >= MAX_DLIGHTS)
+		return false;
+	if (!hit->surf || !hit->surf->plane || hit->sky || hit->is_entity)
+		return false;
+	if (hit->t < 12.0f)
+		return false;
+	nd = -DotProduct(hit->normal, rayDir);
+	if (nd < 0.05f)
+		return false;
+	/* Sky-sourced hits already came through the opening. Other hits must
+	 * pass the same sun/sky escape the path tracer uses. */
+	if (!from_sky && !DL_PathSkyLights(hit->pos, hit->normal))
+		return false;
+	/*
+	 * Off the face far enough that the pool covers the wall, still inside
+	 * the room. A bulb buried in the plane never reaches neighboring luxels.
+	 */
+	VectorMA(hit->pos, 36.0f, hit->normal, pos);
+	if (DL_RayNearExisting(pos))
+		return true;
+	DL_PushOneDlight(pos, DL_RAY_DL_RADIUS, 1.05f, 1.00f, 0.92f);
+	VectorCopy(pos, dl_ray_origins[dl_ray_pushed]);
+	dl_ray_pushed++;
+	return true;
+}
+
+/*
+ * From just inside a sky hit, walk the light direction onto a real face.
+ * Ceiling lips fail the front test; step past them so the floor and the
+ * sunlit wall under the opening still activate.
+ */
+static void DL_LightThroughSky(const vec3_t start, const vec3_t dir)
+{
+	vec3_t org;
+	dl_hit_t hit;
+	int guard;
+
+	VectorCopy(start, org);
+	for (guard = 0; guard < 3 && dl_ray_pushed < DL_RAY_DL_MAX; guard++) {
+		if (!DL_Trace(org, dir, DL_EPS, 1600.0f, &hit))
+			return;
+		if (DL_PushRayHit(&hit, dir, true))
+			return;
+		VectorMA(hit.pos, 16.0f, dir, org);
+	}
+}
+
+static void DL_ConsiderRay(const vec3_t origin, const vec3_t dir)
+{
+	dl_hit_t hit;
+	vec3_t sun, emit, inside;
+
+	if (dl_ray_pushed >= DL_RAY_DL_MAX)
+		return;
+	if (!DL_Trace(origin, dir, DL_EPS, 2200.0f, &hit)) {
+		/* Cleared the world. Path tracing shades this pixel as sky. */
+		hit.sky = true;
+		hit.t = 640.0f;
+		VectorMA(origin, hit.t, dir, hit.pos);
+	}
+	if (!hit.sky) {
+		DL_PushRayHit(&hit, dir, false);
+		return;
+	}
+	dl_ray_sky_seen++;
+	/*
+	 * This view ray sees the sky. Path tracing lights the surfaces that
+	 * opening can see — the floor under it and the face the sun hits —
+	 * not the sky brush itself.
+	 */
+	DL_SunDir(sun);
+	emit[0] = -sun[0];
+	emit[1] = -sun[1];
+	emit[2] = -sun[2];
+	{
+		/* Far enough back to leave the sky brush and stand in the opening. */
+		float back = hit.t * 0.25f;
+		if (back < 32.0f)
+			back = 32.0f;
+		if (back > 240.0f)
+			back = 240.0f;
+		VectorMA(hit.pos, -back, dir, inside);
+	}
+	DL_LightThroughSky(inside, emit);
+	VectorSet(emit, 0.0f, 0.0f, -1.0f);
+	DL_LightThroughSky(inside, emit);
+}
+
+/*
+ * Openings the player can actually see. A ray to the sky face that gets
+ * there (no wall first) is the same test the path tracer uses, and it does
+ * not depend on the crosshair sitting on the hole.
+ */
+static void DL_LightVisiblePortals(void)
+{
+	int i, j, n = 0, reached = 0;
+	int order[48];
+	float score[48];
+	static int probed;
+
+	for (i = 0; i < 48; i++) {
+		order[i] = -1;
+		score[i] = 1e12f;
+	}
+	for (i = 0; i < dl_num_skylights; i++) {
+		vec3_t d;
+		float dist;
+		int placed = 0;
+
+		VectorSubtract(dl_skylights[i].center, r_origin, d);
+		dist = VectorLength(d);
+		if (dist < 8.0f || dist > 1800.0f)
+			continue;
+		for (j = 0; j < n; j++) {
+			if (dist < score[j]) {
+				int m;
+				if (n < 48)
+					n++;
+				for (m = n - 1; m > j; m--) {
+					order[m] = order[m - 1];
+					score[m] = score[m - 1];
+				}
+				order[j] = i;
+				score[j] = dist;
+				placed = 1;
+				break;
+			}
+		}
+		if (!placed && n < 48) {
+			order[n] = i;
+			score[n] = dist;
+			n++;
+		}
+	}
+
+	for (i = 0; i < n && dl_ray_pushed < DL_RAY_DL_MAX; i++) {
+		const dl_light_t *P = &dl_skylights[order[i]];
+		vec3_t dir, inside, sun, emit, skypos;
+		float dist, back;
+		dl_hit_t hit;
+
+		VectorSubtract(P->center, r_origin, dir);
+		dist = VectorNormalize(dir);
+		if (!DL_Trace(r_origin, dir, DL_EPS, dist + 32.0f, &hit))
+			continue;
+		/*
+		 * The sky face often loses the hit to the brush just behind it.
+		 * Reaching the portal distance means this opening is in line of sight.
+		 * A much closer hit is a real wall.
+		 */
+		if (!hit.sky && hit.t < dist - 64.0f)
+			continue;
+		reached++;
+		dl_ray_sky_seen++;
+		if (hit.sky)
+			VectorCopy(hit.pos, skypos);
+		else
+			VectorCopy(P->center, skypos);
+		DL_SunDir(sun);
+		emit[0] = -sun[0];
+		emit[1] = -sun[1];
+		emit[2] = -sun[2];
+		back = (hit.sky ? hit.t : dist) * 0.22f;
+		if (back < 36.0f)
+			back = 36.0f;
+		if (back > 200.0f)
+			back = 200.0f;
+		VectorMA(skypos, -back, dir, inside);
+		DL_LightThroughSky(inside, emit);
+		VectorSet(emit, 0.0f, 0.0f, -1.0f);
+		DL_LightThroughSky(inside, emit);
+	}
+	if (!probed) {
+		probed = 1;
+		DL_RunLog("dl skyprobe near=%i reached=%i ray=%i\n",
+			n, reached, dl_ray_pushed);
+	}
+}
+
+#ifdef __APPLE__
+/*
+ * Project the path tracer onto the lightmap luxel each pixel hits.
+ * The bright spots are the path tracer's hits, not a round pool nearby.
+ */
+#define DL_SPOT_W 256
+#define DL_SPOT_H 144
+
+static float dl_spot_rgb[DL_SPOT_W * DL_SPOT_H * 3];
+static float dl_spot_acc[DL_SPOT_W * DL_SPOT_H * 3];
+static float dl_spot_z[DL_SPOT_W * DL_SPOT_H];
+static byte dl_spot_path_px[DL_SPOT_W * DL_SPOT_H * 3];
+static int dl_spot_cmp_serial;
+static int dl_spot_acc_init;
+#define DL_SPOT_PREV 2048
+static msurface_t *dl_tiny_prev[DL_SPOT_PREV];
+static int dl_tiny_nprev;
+/* Shade bands of the path image, and the region each pixel belongs to. */
+#define DL_SHADE_MAX 2048
+static short dl_shade_band[DL_SPOT_W * DL_SPOT_H];
+static short dl_shade_comp[DL_SPOT_W * DL_SPOT_H];
+static float dl_shade_col[DL_SHADE_MAX][3];
+static int dl_shade_stack[DL_SPOT_W * DL_SPOT_H];
+static int dl_shade_n;
+
+static void DL_WriteTGA(const char *path, const byte *rgb, int w, int h)
+{
+	FILE *f;
+	byte header[18];
+	int x, y;
+
+	f = fopen(path, "wb");
+	if (!f)
+		return;
+	memset(header, 0, sizeof(header));
+	header[2] = 2;
+	header[12] = (byte)(w & 255);
+	header[13] = (byte)(w >> 8);
+	header[14] = (byte)(h & 255);
+	header[15] = (byte)(h >> 8);
+	header[16] = 24;
+	fwrite(header, 1, 18, f);
+	for (y = h - 1; y >= 0; y--) {
+		for (x = 0; x < w; x++) {
+			const byte *p = rgb + (y * w + x) * 3;
+			byte bgr[3];
+			bgr[0] = p[2];
+			bgr[1] = p[1];
+			bgr[2] = p[0];
+			fwrite(bgr, 1, 3, f);
+		}
+	}
+	fclose(f);
+}
+
+static qboolean DL_WorldToLuxel(const msurface_t *surf, const vec3_t pos, int *s_out, int *t_out)
+{
+	mtexinfo_t *tex;
+	float st, tt;
+	int si, ti, smax, tmax;
+
+	if (!surf || !surf->texinfo)
+		return false;
+	tex = surf->texinfo;
+	st = DotProduct(pos, tex->vecs[0]) + tex->vecs[0][3] - surf->texturemins[0];
+	tt = DotProduct(pos, tex->vecs[1]) + tex->vecs[1][3] - surf->texturemins[1];
+	si = (int)floorf(st / 16.0f);
+	ti = (int)floorf(tt / 16.0f);
+	smax = (surf->extents[0] >> 4) + 1;
+	tmax = (surf->extents[1] >> 4) + 1;
+	if (si < 0 || ti < 0 || si >= smax || ti >= tmax)
+		return false;
+	*s_out = si;
+	*t_out = ti;
+	return true;
+}
+
+/*
+ * High-res light filter. One world unit per texel (stock lightmap is 16).
+ * Bound on texture unit 1. Bytes are an overbright filter: about 64 keeps
+ * the wall color, darker values darken it, 255 lights it about 4x and the
+ * ray's own color tints it. Pages are created when a face is first hit.
+ * 256 pages of 1024² RGBA is 1 GB of CPU texels plus the GL copy.
+ */
+#define HRL_STEP		1
+#define HRL_PAGE		1024
+#define HRL_MAX_PAGES		256
+
+typedef struct {
+	int		page;
+	int		s, t;
+	int		w, h;
+	int		seen;
+	int		accum_frame;
+	float		*accum;
+	qboolean	live;
+} hrl_slot_t;
+
+static hrl_slot_t	*hrl_slot;
+static int		hrl_nslots;
+static const bspModel_t *hrl_world;
+static byte		*hrl_page_cpu[HRL_MAX_PAGES];
+static unsigned		hrl_page_gl[HRL_MAX_PAGES];
+static int		hrl_npages;
+static int		hrl_row_x[HRL_MAX_PAGES];
+static int		hrl_row_y[HRL_MAX_PAGES];
+static int		hrl_row_h[HRL_MAX_PAGES];
+static float		*hrl_bake_rgb;
+static byte		*hrl_bake_mark;
+static int		hrl_bake_idx;
+static int		hrl_bake_si, hrl_bake_ti;
+static int		hrl_bake_faces;
+static qboolean		hrl_bake_done;
+
+static void HRL_BakeReset(void)
+{
+	free(hrl_bake_rgb);
+	hrl_bake_rgb = NULL;
+	free(hrl_bake_mark);
+	hrl_bake_mark = NULL;
+	hrl_bake_idx = 0;
+	hrl_bake_si = 0;
+	hrl_bake_ti = 0;
+	hrl_bake_faces = 0;
+	hrl_bake_done = false;
+}
+
+static void HRL_Free(void)
+{
+	int i;
+	for (i = 0; i < hrl_nslots; i++)
+		free(hrl_slot[i].accum);
+	for (i = 0; i < hrl_npages; i++) {
+		free(hrl_page_cpu[i]);
+		hrl_page_cpu[i] = NULL;
+		if (hrl_page_gl[i]) {
+			qglDeleteTextures(1, &hrl_page_gl[i]);
+			hrl_page_gl[i] = 0;
+		}
+	}
+	free(hrl_slot);
+	hrl_slot = NULL;
+	hrl_nslots = 0;
+	hrl_npages = 0;
+	hrl_world = NULL;
+	memset(hrl_row_x, 0, sizeof(hrl_row_x));
+	memset(hrl_row_y, 0, sizeof(hrl_row_y));
+	memset(hrl_row_h, 0, sizeof(hrl_row_h));
+	HRL_BakeReset();
+}
+
+static qboolean HRL_AllocRect(int w, int h, int *page, int *s, int *t)
+{
+	int i;
+	w += 2;
+	h += 2;
+	if (w > HRL_PAGE || h > HRL_PAGE)
+		return false;
+	for (i = 0; i < hrl_npages; i++) {
+		if (hrl_row_h[i] >= h && hrl_row_x[i] + w <= HRL_PAGE
+			&& hrl_row_y[i] + hrl_row_h[i] <= HRL_PAGE) {
+			*page = i;
+			*s = hrl_row_x[i];
+			*t = hrl_row_y[i];
+			hrl_row_x[i] += w;
+			return true;
+		}
+		if (hrl_row_y[i] + hrl_row_h[i] + h <= HRL_PAGE) {
+			hrl_row_y[i] += hrl_row_h[i];
+			hrl_row_x[i] = 0;
+			hrl_row_h[i] = h;
+			*page = i;
+			*s = 0;
+			*t = hrl_row_y[i];
+			hrl_row_x[i] = w;
+			return true;
+		}
+	}
+	if (hrl_npages >= HRL_MAX_PAGES)
+		return false;
+	i = hrl_npages++;
+	hrl_page_cpu[i] = (byte *)calloc((size_t)HRL_PAGE * HRL_PAGE * 4, 1);
+	if (!hrl_page_cpu[i]) {
+		hrl_npages--;
+		return false;
+	}
+	qglGenTextures(1, &hrl_page_gl[i]);
+	GL_Bind(hrl_page_gl[i]);
+	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+	qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, HRL_PAGE, HRL_PAGE, 0,
+		GL_RGBA, GL_UNSIGNED_BYTE, hrl_page_cpu[i]);
+	hrl_row_x[i] = w;
+	hrl_row_y[i] = 0;
+	hrl_row_h[i] = h;
+	*page = i;
+	*s = 0;
+	*t = 0;
+	return true;
+}
+
+static void HRL_EnsureWorld(void)
+{
+	int i;
+	if (hrl_world == r_worldmodel && hrl_slot)
+		return;
+	HRL_Free();
+	if (!r_worldmodel || r_worldmodel->numsurfaces < 1)
+		return;
+	hrl_nslots = r_worldmodel->numsurfaces;
+	hrl_slot = (hrl_slot_t *)calloc((size_t)hrl_nslots, sizeof(hrl_slot_t));
+	if (!hrl_slot) {
+		hrl_nslots = 0;
+		return;
+	}
+	for (i = 0; i < hrl_nslots; i++)
+		hrl_slot[i].page = -1;
+	hrl_world = r_worldmodel;
+}
+
+static hrl_slot_t *HRL_Slot(const msurface_t *surf)
+{
+	int idx;
+	hrl_slot_t *sl;
+	int w, h;
+	if (!surf || !hrl_slot || !r_worldmodel)
+		return NULL;
+	idx = (int)(surf - r_worldmodel->surfaces);
+	if (idx < 0 || idx >= hrl_nslots)
+		return NULL;
+	sl = &hrl_slot[idx];
+	if (sl->page >= 0)
+		return sl;
+	if (!surf->texinfo || (surf->texinfo->flags & (SURF_SKY | SURF_WARP | SURF_TRANS33 | SURF_TRANS66)))
+		return NULL;
+	w = surf->extents[0] / HRL_STEP + 1;
+	h = surf->extents[1] / HRL_STEP + 1;
+	if (w < 1 || h < 1 || w > HRL_PAGE - 2 || h > HRL_PAGE - 2)
+		return NULL;
+	if (!HRL_AllocRect(w, h, &sl->page, &sl->s, &sl->t))
+		return NULL;
+	sl->w = w;
+	sl->h = h;
+	return sl;
+}
+
+static byte *HRL_Texel(hrl_slot_t *sl, int si, int ti)
+{
+	int x, y;
+	if (si < 0 || ti < 0 || si >= sl->w || ti >= sl->h)
+		return NULL;
+	x = sl->s + 1 + si;
+	y = sl->t + 1 + ti;
+	return hrl_page_cpu[sl->page] + ((size_t)y * HRL_PAGE + (size_t)x) * 4;
+}
+
+/* Map one HDR path channel into an overbright byte. 64 is about 1x. */
+static int HRL_Chan(float x)
+{
+	float y;
+	int v;
+	if (x <= 0.0f)
+		return 0;
+	y = x / (1.0f + x * 0.35f);
+	v = (int)(y * 180.0f + 0.5f);
+	if (v > 255)
+		v = 255;
+	return v;
+}
+
+/* This frame's hits, as rgb mass plus weight. One buffer per face. */
+static float *HRL_FrameTexel(hrl_slot_t *sl, int si, int ti)
+{
+	if (si < 0 || ti < 0 || si >= sl->w || ti >= sl->h)
+		return NULL;
+	if (sl->accum_frame != r_framecount || !sl->accum) {
+		free(sl->accum);
+		sl->accum = (float *)calloc((size_t)sl->w * (size_t)sl->h * 4, sizeof(float));
+		sl->accum_frame = r_framecount;
+		if (!sl->accum)
+			return NULL;
+	}
+	return sl->accum + ((size_t)ti * (size_t)sl->w + (size_t)si) * 4;
+}
+
+static void HRL_Paint(msurface_t *surf, const vec3_t pos, const float rgb[3], int rad)
+{
+	mtexinfo_t *tex;
+	hrl_slot_t *sl;
+	float st, tt, sig, denom;
+	int si, ti, ds, dt;
+	int cr, cg, cb;
+
+	tex = surf->texinfo;
+	if (!tex || !rgb)
+		return;
+	sl = HRL_Slot(surf);
+	if (!sl)
+		return;
+	if (rad < 1)
+		rad = 1;
+	if (rad > 18)
+		rad = 18;
+	st = DotProduct(pos, tex->vecs[0]) + tex->vecs[0][3] - surf->texturemins[0];
+	tt = DotProduct(pos, tex->vecs[1]) + tex->vecs[1][3] - surf->texturemins[1];
+	si = (int)floorf(st / (float)HRL_STEP);
+	ti = (int)floorf(tt / (float)HRL_STEP);
+	cr = HRL_Chan(rgb[0]);
+	cg = HRL_Chan(rgb[1]);
+	cb = HRL_Chan(rgb[2]);
+	sig = (float)rad * 0.55f;
+	denom = 2.0f * sig * sig;
+	for (dt = -rad; dt <= rad; dt++) {
+		for (ds = -rad; ds <= rad; ds++) {
+			float *a;
+			float w = expf(-(float)(ds * ds + dt * dt) / denom);
+			if (w < 0.25f)
+				continue;
+			a = HRL_FrameTexel(sl, si + ds, ti + dt);
+			if (!a)
+				continue;
+			a[0] += (float)cr * w;
+			a[1] += (float)cg * w;
+			a[2] += (float)cb * w;
+			a[3] += w;
+		}
+	}
+	sl->live = true;
+}
+
+/* Fold this frame's soft splats into the lasting stain. */
+static void HRL_Composite(hrl_slot_t *sl)
+{
+	int si, ti;
+	float learn;
+	if (!sl->accum || sl->accum_frame != r_framecount)
+		return;
+	if (sl->seen < 24)
+		sl->seen++;
+	learn = 1.0f / (float)sl->seen;
+	for (ti = 0; ti < sl->h; ti++) {
+		for (si = 0; si < sl->w; si++) {
+			float *a = sl->accum + ((size_t)ti * (size_t)sl->w + (size_t)si) * 4;
+			byte *p;
+			float fw, fr, fg, fb, cover, take;
+			int v, cov;
+			if (a[3] < 0.04f)
+				continue;
+			fw = a[3];
+			fr = a[0] / fw;
+			fg = a[1] / fw;
+			fb = a[2] / fw;
+			/* One solid hit covers the center. The fringe stays faint. */
+			cover = 1.0f - expf(-fw * 1.6f);
+			if (cover > 1.0f)
+				cover = 1.0f;
+			p = HRL_Texel(sl, si, ti);
+			if (!p)
+				continue;
+			take = (p[3] == 0) ? 1.0f : learn;
+			v = (int)(p[0] + (fr - p[0]) * take + 0.5f);
+			if (v < 0) v = 0;
+			if (v > 255) v = 255;
+			p[0] = (byte)v;
+			v = (int)(p[1] + (fg - p[1]) * take + 0.5f);
+			if (v < 0) v = 0;
+			if (v > 255) v = 255;
+			p[1] = (byte)v;
+			v = (int)(p[2] + (fb - p[2]) * take + 0.5f);
+			if (v < 0) v = 0;
+			if (v > 255) v = 255;
+			p[2] = (byte)v;
+			cov = (int)(cover * 255.0f + 0.5f);
+			/* The soft edge locks once the face has settled. New texels still appear. */
+			if ((p[3] == 0 || sl->seen < 12) && cov > p[3])
+				p[3] = (byte)cov;
+		}
+	}
+	free(sl->accum);
+	sl->accum = NULL;
+}
+
+/* Drop last frame's light so this frame's rays replace it. */
+static void HRL_ClearSlot(msurface_t *surf)
+{
+	int idx, row;
+	hrl_slot_t *sl;
+	if (!surf || !hrl_slot || !r_worldmodel)
+		return;
+	idx = (int)(surf - r_worldmodel->surfaces);
+	if (idx < 0 || idx >= hrl_nslots)
+		return;
+	sl = &hrl_slot[idx];
+	if (sl->page < 0)
+		return;
+	for (row = 0; row < sl->h + 2; row++) {
+		byte *p = hrl_page_cpu[sl->page]
+			+ (((size_t)sl->t + (size_t)row) * HRL_PAGE + (size_t)sl->s) * 4;
+		memset(p, 0, (size_t)(sl->w + 2) * 4);
+	}
+	free(sl->accum);
+	sl->accum = NULL;
+	sl->accum_frame = 0;
+	sl->seen = 0;
+	sl->live = false;
+}
+
+static void HRL_Upload(const msurface_t *surf)
+{
+	hrl_slot_t *sl;
+	int idx, row, y;
+	byte *tmp;
+	sl = HRL_Slot((msurface_t *)surf);
+	if (!sl || sl->page < 0 || !sl->live)
+		return;
+	idx = (int)(surf - r_worldmodel->surfaces);
+	if (idx < 0 || idx >= hrl_nslots)
+		return;
+	HRL_Composite(sl);
+	/* Replicate the interior edge into the 1-texel gutter. */
+	for (y = 0; y < sl->h; y++) {
+		byte *rowp = HRL_Texel(sl, 0, y);
+		byte *left, *right;
+		if (!rowp)
+			continue;
+		left = rowp - 4;
+		right = HRL_Texel(sl, sl->w - 1, y);
+		if (right)
+			memcpy(right + 4, right, 4);
+		memcpy(left, rowp, 4);
+	}
+	{
+		byte *top = hrl_page_cpu[sl->page]
+			+ ((size_t)sl->t * HRL_PAGE + (size_t)sl->s) * 4;
+		byte *in = top + (size_t)HRL_PAGE * 4;
+		byte *bot = in + (size_t)sl->h * HRL_PAGE * 4;
+		memcpy(top, in, (size_t)(sl->w + 2) * 4);
+		memcpy(bot, bot - (size_t)HRL_PAGE * 4, (size_t)(sl->w + 2) * 4);
+	}
+	tmp = (byte *)malloc((size_t)(sl->w + 2) * (sl->h + 2) * 4);
+	if (!tmp)
+		return;
+	for (row = 0; row < sl->h + 2; row++) {
+		byte *src = hrl_page_cpu[sl->page]
+			+ (((size_t)sl->t + (size_t)row) * HRL_PAGE + (size_t)sl->s) * 4;
+		byte *dst = tmp + (size_t)row * (sl->w + 2) * 4;
+		int col;
+		memcpy(dst, src, (size_t)(sl->w + 2) * 4);
+		/* Coverage stays on this texel. Empty space is not filled in. */
+		for (col = 0; col < sl->w + 2; col++) {
+			float c = dst[col * 4 + 3] / 255.0f;
+			float f = c * c * (3.0f - 2.0f * c);
+			dst[col * 4 + 0] = (byte)(dst[col * 4 + 0] * f);
+			dst[col * 4 + 1] = (byte)(dst[col * 4 + 1] * f);
+			dst[col * 4 + 2] = (byte)(dst[col * 4 + 2] * f);
+			dst[col * 4 + 3] = 255;
+		}
+	}
+	GL_Bind(hrl_page_gl[sl->page]);
+	qglTexSubImage2D(GL_TEXTURE_2D, 0, sl->s, sl->t, sl->w + 2, sl->h + 2,
+		GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+	free(tmp);
+	(void)idx;
+}
+
+qboolean R_HiresLightBind(const msurface_t *surf, int *texnum)
+{
+	int idx;
+	if (!hrl_slot || !surf || !r_worldmodel || !texnum)
+		return false;
+	if (!R_DynLightActive() || R_DynLightPathMode())
+		return false;
+	idx = (int)(surf - r_worldmodel->surfaces);
+	if (idx < 0 || idx >= hrl_nslots)
+		return false;
+	if (hrl_slot[idx].page < 0 || !hrl_slot[idx].live)
+		return false;
+	*texnum = (int)hrl_page_gl[hrl_slot[idx].page];
+	return *texnum != 0;
+}
+
+void R_HiresLightTexCoord(const msurface_t *surf, const float *xyz, float *s, float *t)
+{
+	int idx;
+	hrl_slot_t *sl;
+	mtexinfo_t *tex;
+	float ws, wt;
+	idx = (int)(surf - r_worldmodel->surfaces);
+	sl = &hrl_slot[idx];
+	tex = surf->texinfo;
+	ws = DotProduct(xyz, tex->vecs[0]) + tex->vecs[0][3] - surf->texturemins[0];
+	wt = DotProduct(xyz, tex->vecs[1]) + tex->vecs[1][3] - surf->texturemins[1];
+	*s = (sl->s + 1.0f + ws / (float)HRL_STEP + 0.5f) / (float)HRL_PAGE;
+	*t = (sl->t + 1.0f + wt / (float)HRL_STEP + 0.5f) / (float)HRL_PAGE;
+}
+
+#ifndef GL_COMBINE
+#define GL_COMBINE			0x8570
+#define GL_COMBINE_RGB			0x8571
+#define GL_COMBINE_ALPHA		0x8572
+#define GL_RGB_SCALE			0x8573
+#define GL_PREVIOUS			0x8578
+#define GL_SOURCE0_RGB			0x8580
+#define GL_SOURCE1_RGB			0x8581
+#define GL_SOURCE0_ALPHA		0x8588
+#define GL_OPERAND0_RGB			0x8590
+#define GL_OPERAND1_RGB			0x8591
+#endif
+
+static int HRL_CombineOk(void)
+{
+	static int ok = -1;
+	const char *ver, *ext;
+	if (ok >= 0)
+		return ok;
+	ok = 0;
+	ver = (const char *)qglGetString(GL_VERSION);
+	if (ver && ver[0] >= '2' && ver[0] <= '9')
+		ok = 1;
+	else if (ver && ver[0] == '1' && ver[1] == '.' && ver[2] >= '3' && ver[2] <= '9')
+		ok = 1;
+	if (!ok) {
+		ext = (const char *)qglGetString(GL_EXTENSIONS);
+		if (ext && (strstr(ext, "GL_ARB_texture_env_combine")
+			|| strstr(ext, "GL_EXT_texture_env_combine")))
+			ok = 1;
+	}
+	return ok;
+}
+
+/*
+ * Texture unit 1 multiplies the wall. RGB_SCALE 4 turns byte 64 into the
+ * wall color itself, and 255 into about four times that color.
+ */
+qboolean R_HiresLightEnv(qboolean overbright)
+{
+	int tmu = gl_state.currentTMU;
+	qboolean scaled = false;
+	GL_SelectTexture(1);
+	if (!overbright || !HRL_CombineOk())
+		GL_TexEnv(GL_MODULATE);
+	else {
+		qglTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+		qglTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+		qglTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
+		qglTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_PREVIOUS);
+		qglTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
+		qglTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
+		qglTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE, 4);
+		qglTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
+		qglTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_PREVIOUS);
+		gl_state.currentEnvModes[1] = (int)GL_COMBINE;
+		scaled = true;
+	}
+	GL_SelectTexture(tmu);
+	return scaled;
+}
+
+/* Blend painted cells with their neighbors so the face stays one surface. */
+static void DL_SmoothStains(msurface_t *surf)
+{
+	int smax, tmax, size, s, t, pass;
+	float *tmp;
+
+	if (!surf->dl_light || surf->dl_light_size < 2)
+		return;
+	smax = (surf->extents[0] >> 4) + 1;
+	tmax = (surf->extents[1] >> 4) + 1;
+	size = smax * tmax;
+	if (size != surf->dl_light_size || size > 34 * 34)
+		return;
+	tmp = (float *)malloc((size_t)size * 3 * sizeof(float));
+	if (!tmp)
+		return;
+	for (pass = 0; pass < 2; pass++) {
+		memcpy(tmp, surf->dl_light, (size_t)size * 3 * sizeof(float));
+		for (t = 0; t < tmax; t++) {
+			for (s = 0; s < smax; s++) {
+				float sum[3], wsum, lum;
+				int ds, dt, litn;
+				sum[0] = sum[1] = sum[2] = 0.0f;
+				wsum = 0.0f;
+				litn = 0;
+				for (dt = -1; dt <= 1; dt++) {
+					int t2 = t + dt;
+					if (t2 < 0 || t2 >= tmax)
+						continue;
+					for (ds = -1; ds <= 1; ds++) {
+						int s2 = s + ds;
+						float *p, w, pl;
+						if (s2 < 0 || s2 >= smax)
+							continue;
+						p = tmp + (t2 * smax + s2) * 3;
+						pl = p[0] + p[1] + p[2];
+						w = (ds == 0 && dt == 0) ? 2.0f : 1.0f;
+						if (pl > 1.0f)
+							litn++;
+						sum[0] += p[0] * w;
+						sum[1] += p[1] * w;
+						sum[2] += p[2] * w;
+						wsum += w;
+					}
+				}
+				lum = tmp[(t * smax + s) * 3] + tmp[(t * smax + s) * 3 + 1]
+					+ tmp[(t * smax + s) * 3 + 2];
+				/* Keep empty corners empty. Fill a hole only when it is surrounded. */
+				if (lum < 1.0f && litn < 4)
+					continue;
+				if (wsum < 1.0f)
+					continue;
+				surf->dl_light[(t * smax + s) * 3 + 0] = sum[0] / wsum;
+				surf->dl_light[(t * smax + s) * 3 + 1] = sum[1] / wsum;
+				surf->dl_light[(t * smax + s) * 3 + 2] = sum[2] / wsum;
+			}
+		}
+	}
+	free(tmp);
+}
+
+/* Shadow, then a few steps of light. Edges are where the band changes. */
+static int DL_ShadeBand(float lum)
+{
+	if (lum < 0.22f)
+		return 0;
+	if (lum < 0.45f)
+		return 1;
+	if (lum < 0.80f)
+		return 2;
+	if (lum < 1.40f)
+		return 3;
+	if (lum < 2.40f)
+		return 4;
+	if (lum < 4.00f)
+		return 5;
+	return 6;
+}
+
+/*
+ * Split the path image into regions of one shade. Each region is the area
+ * between light edges, and it gets that area's average color.
+ */
+static void DL_BuildShadeRegions(void)
+{
+	static float smooth[DL_SPOT_W * DL_SPOT_H];
+	static float sum[DL_SHADE_MAX][3];
+	static int cnt[DL_SHADE_MAX];
+	int x, y, i, n, sp;
+
+	for (y = 0; y < DL_SPOT_H; y++) {
+		for (x = 0; x < DL_SPOT_W; x++) {
+			float s = 0;
+			int nbs = 0, dy, dx;
+			for (dy = -1; dy <= 1; dy++) {
+				int yy = y + dy;
+				if (yy < 0 || yy >= DL_SPOT_H)
+					continue;
+				for (dx = -1; dx <= 1; dx++) {
+					int xx = x + dx;
+					const float *c;
+					if (xx < 0 || xx >= DL_SPOT_W)
+						continue;
+					c = dl_spot_acc + (yy * DL_SPOT_W + xx) * 3;
+					s += c[0] + c[1] + c[2];
+					nbs++;
+				}
+			}
+			smooth[y * DL_SPOT_W + x] = nbs ? s / (float)nbs : 0;
+		}
+	}
+	for (i = 0; i < DL_SPOT_W * DL_SPOT_H; i++) {
+		float ze = dl_spot_z[i];
+		if (ze < 8.0f || ze > 9000.0f)
+			dl_shade_band[i] = -1;
+		else
+			dl_shade_band[i] = (short)DL_ShadeBand(smooth[i]);
+		dl_shade_comp[i] = -1;
+	}
+	dl_shade_n = 0;
+	for (y = 0; y < DL_SPOT_H && dl_shade_n < DL_SHADE_MAX; y++) {
+		for (x = 0; x < DL_SPOT_W && dl_shade_n < DL_SHADE_MAX; x++) {
+			int id, seed = y * DL_SPOT_W + x;
+			if (dl_shade_comp[seed] >= 0 || dl_shade_band[seed] < 1)
+				continue;
+			id = dl_shade_n++;
+			sum[id][0] = sum[id][1] = sum[id][2] = 0;
+			cnt[id] = 0;
+			sp = 0;
+			dl_shade_stack[sp++] = seed;
+			dl_shade_comp[seed] = (short)id;
+			while (sp > 0) {
+				int p = dl_shade_stack[--sp];
+				int px = p % DL_SPOT_W;
+				int py = p / DL_SPOT_W;
+				int dir;
+				const float *c = dl_spot_acc + p * 3;
+				sum[id][0] += c[0];
+				sum[id][1] += c[1];
+				sum[id][2] += c[2];
+				cnt[id]++;
+				for (dir = 0; dir < 4; dir++) {
+					int nx = px + (dir == 0) - (dir == 1);
+					int ny = py + (dir == 2) - (dir == 3);
+					int np;
+					if (nx < 0 || ny < 0 || nx >= DL_SPOT_W || ny >= DL_SPOT_H)
+						continue;
+					np = ny * DL_SPOT_W + nx;
+					if (dl_shade_comp[np] >= 0)
+						continue;
+					if (dl_shade_band[np] != dl_shade_band[seed])
+						continue;
+					dl_shade_comp[np] = (short)id;
+					dl_shade_stack[sp++] = np;
+				}
+			}
+			n = cnt[id] > 0 ? cnt[id] : 1;
+			dl_shade_col[id][0] = sum[id][0] / (float)n;
+			dl_shade_col[id][1] = sum[id][1] / (float)n;
+			dl_shade_col[id][2] = sum[id][2] / (float)n;
+		}
+	}
+}
+
+/* Texture coordinate at a texel center, solved onto the face plane. */
+static qboolean HRL_TexelPos(const msurface_t *surf, int si, int ti, vec3_t pos, vec3_t normal)
+{
+	mtexinfo_t *tex;
+	float s, t, m[3][3], b[3];
+	if (!surf || !surf->plane || !surf->texinfo)
+		return false;
+	tex = surf->texinfo;
+	DL_SurfNormal(surf, normal);
+	s = surf->texturemins[0] + ((float)si + 0.5f) * (float)HRL_STEP;
+	t = surf->texturemins[1] + ((float)ti + 0.5f) * (float)HRL_STEP;
+	m[0][0] = tex->vecs[0][0]; m[0][1] = tex->vecs[0][1]; m[0][2] = tex->vecs[0][2];
+	m[1][0] = tex->vecs[1][0]; m[1][1] = tex->vecs[1][1]; m[1][2] = tex->vecs[1][2];
+	m[2][0] = normal[0]; m[2][1] = normal[1]; m[2][2] = normal[2];
+	b[0] = s - tex->vecs[0][3];
+	b[1] = t - tex->vecs[1][3];
+	b[2] = (surf->flags & SURF_PLANEBACK) ? -surf->plane->dist : surf->plane->dist;
+	{
+		float det, inv, x[3];
+		det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+			- m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+			+ m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+		if (det < 1e-8f && det > -1e-8f)
+			return false;
+		inv = 1.0f / det;
+		x[0] = inv * (b[0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+			- m[0][1] * (b[1] * m[2][2] - m[1][2] * b[2])
+			+ m[0][2] * (b[1] * m[2][1] - m[1][1] * b[2]));
+		x[1] = inv * (m[0][0] * (b[1] * m[2][2] - m[1][2] * b[2])
+			- b[0] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+			+ m[0][2] * (m[1][0] * b[2] - b[1] * m[2][0]));
+		x[2] = inv * (m[0][0] * (m[1][1] * b[2] - b[1] * m[2][1])
+			- m[0][1] * (m[1][0] * b[2] - b[1] * m[2][0])
+			+ b[0] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]));
+		VectorCopy(x, pos);
+	}
+	return true;
+}
+
+/* Turn one face's samples into flat shade regions and keep them. */
+static qboolean HRL_CommitFace(msurface_t *surf, hrl_slot_t *sl)
+{
+	int w = sl->w, h = sl->h, n = w * h;
+	int i, x, y, sp, id, ncomp;
+	short *band, *comp;
+	int *stack;
+	float *sum;
+	int *cnt;
+	const float exposure = 0.35f;
+
+	band = (short *)malloc((size_t)n * sizeof(short));
+	comp = (short *)malloc((size_t)n * sizeof(short));
+	stack = (int *)malloc((size_t)n * sizeof(int));
+	if (!band || !comp || !stack || !hrl_bake_rgb) {
+		free(band);
+		free(comp);
+		free(stack);
+		return false;
+	}
+	for (i = 0; i < n; i++)
+		comp[i] = -1;
+	{
+		/* Blur before the bands so one-sample noise does not become a speckle. */
+		float *lum = (float *)malloc((size_t)n * sizeof(float));
+		float *blur = (float *)malloc((size_t)n * sizeof(float));
+		const int rad = 4;
+		if (!lum || !blur) {
+			free(lum);
+			free(blur);
+			free(band);
+			free(comp);
+			free(stack);
+			return false;
+		}
+		for (i = 0; i < n; i++) {
+			const float *c = hrl_bake_rgb + i * 3;
+			lum[i] = (c[0] + c[1] + c[2]) * exposure;
+		}
+		for (y = 0; y < h; y++) {
+			for (x = 0; x < w; x++) {
+				float s = 0;
+				int k, nb = 0;
+				for (k = -rad; k <= rad; k++) {
+					int xx = x + k;
+					if (xx < 0 || xx >= w)
+						continue;
+					s += lum[y * w + xx];
+					nb++;
+				}
+				blur[y * w + x] = nb ? s / (float)nb : 0;
+			}
+		}
+		for (x = 0; x < w; x++) {
+			for (y = 0; y < h; y++) {
+				float s = 0;
+				int k, nb = 0;
+				for (k = -rad; k <= rad; k++) {
+					int yy = y + k;
+					if (yy < 0 || yy >= h)
+						continue;
+					s += blur[yy * w + x];
+					nb++;
+				}
+				band[y * w + x] = (short)DL_ShadeBand(nb ? s / (float)nb : 0);
+			}
+		}
+		free(lum);
+		free(blur);
+	}
+	ncomp = 0;
+	sum = (float *)calloc((size_t)n * 3, sizeof(float));
+	cnt = (int *)calloc((size_t)n, sizeof(int));
+	if (!sum || !cnt) {
+		free(band); free(comp); free(stack); free(sum); free(cnt);
+		return false;
+	}
+	for (y = 0; y < h; y++) {
+		for (x = 0; x < w; x++) {
+			int seed = y * w + x;
+			if (comp[seed] >= 0 || band[seed] < 1)
+				continue;
+			id = ncomp++;
+			sp = 0;
+			stack[sp++] = seed;
+			comp[seed] = (short)id;
+			while (sp > 0) {
+				int p = stack[--sp];
+				int px = p % w;
+				int py = p / w;
+				int dir;
+				const float *c = hrl_bake_rgb + p * 3;
+				sum[id * 3 + 0] += c[0];
+				sum[id * 3 + 1] += c[1];
+				sum[id * 3 + 2] += c[2];
+				cnt[id]++;
+				for (dir = 0; dir < 4; dir++) {
+					int nx = px + (dir == 0) - (dir == 1);
+					int ny = py + (dir == 2) - (dir == 3);
+					int np;
+					if (nx < 0 || ny < 0 || nx >= w || ny >= h)
+						continue;
+					np = ny * w + nx;
+					if (comp[np] >= 0 || band[np] != band[seed])
+						continue;
+					comp[np] = (short)id;
+					stack[sp++] = np;
+				}
+			}
+		}
+	}
+	for (y = 0; y < h; y++) {
+		for (x = 0; x < w; x++) {
+			byte *p = HRL_Texel(sl, x, y);
+			int cid;
+			if (!p)
+				continue;
+			cid = comp[y * w + x];
+			if (cid < 0 || cnt[cid] < 1) {
+				p[0] = p[1] = p[2] = p[3] = 0;
+				continue;
+			}
+			p[0] = (byte)HRL_Chan(sum[cid * 3 + 0] / (float)cnt[cid] * exposure);
+			p[1] = (byte)HRL_Chan(sum[cid * 3 + 1] / (float)cnt[cid] * exposure);
+			p[2] = (byte)HRL_Chan(sum[cid * 3 + 2] / (float)cnt[cid] * exposure);
+			p[3] = 255;
+		}
+	}
+	sl->live = true;
+	HRL_Upload(surf);
+	free(band);
+	free(comp);
+	free(stack);
+	free(sum);
+	free(cnt);
+	return true;
+}
+
+/*
+ * Shade every world texel a few times, group each face into shade regions,
+ * and leave the result on the texture. Returns true once this owns the frame.
+ */
+static qboolean HRL_BakeFrame(void)
+{
+	int budget, n, i, guard;
+	int first, nsurf;
+	float sky, scale;
+	float *pn, *out;
+	msurface_t *surf;
+	hrl_slot_t *sl;
+
+	if (!r_worldmodel)
+		return false;
+	HRL_EnsureWorld();
+	if (!hrl_slot)
+		return false;
+	if (hrl_bake_done)
+		return true;
+	if (!hrl_bake_mark) {
+		hrl_bake_mark = (byte *)calloc((size_t)hrl_nslots, 1);
+		if (!hrl_bake_mark)
+			return false;
+	}
+	if (!r_worldmodel->submodels || r_worldmodel->numSubmodels < 1)
+		return false;
+	first = (int)(r_worldmodel->submodels[0].firstFace - r_worldmodel->surfaces);
+	nsurf = r_worldmodel->submodels[0].numFaces;
+	if (first < 0 || nsurf < 1 || first + nsurf > r_worldmodel->numsurfaces)
+		return false;
+	if (!hrl_bake_faces && !hrl_bake_rgb && hrl_bake_idx == 0 && !hrl_bake_done)
+		DL_RunLog("dl shade: baking %i world faces\n", nsurf);
+	sky = dl_skylight ? dl_skylight->value : 2.4f;
+	scale = dl_lightscale ? dl_lightscale->value : 1.55f;
+
+	/* Finish the face already in progress, otherwise a visible one. */
+	surf = NULL;
+	sl = NULL;
+	if (hrl_bake_rgb) {
+		surf = r_worldmodel->surfaces + hrl_bake_idx;
+		sl = HRL_Slot(surf);
+	}
+	if (!surf) {
+		for (guard = 0; guard < 2 && !surf; guard++) {
+			for (i = 0; i < nsurf; i++) {
+				int rel = hrl_bake_idx - first;
+				int idx;
+				if (rel < 0)
+					rel = 0;
+				idx = first + (rel + i) % nsurf;
+				msurface_t *cand;
+				if (idx < 0 || idx >= hrl_nslots || hrl_bake_mark[idx])
+					continue;
+				cand = r_worldmodel->surfaces + idx;
+				if (guard == 0 && cand->visframe != r_framecount
+					&& cand->visframe != r_framecount - 1)
+					continue;
+				hrl_bake_idx = idx;
+				sl = HRL_Slot(cand);
+				if (!sl) {
+					hrl_bake_mark[idx] = 1;
+					continue;
+				}
+				surf = cand;
+				hrl_bake_si = 0;
+				hrl_bake_ti = 0;
+				free(hrl_bake_rgb);
+				hrl_bake_rgb = (float *)calloc((size_t)sl->w * (size_t)sl->h * 3, sizeof(float));
+				if (!hrl_bake_rgb)
+					return false;
+				break;
+			}
+		}
+	}
+	if (!surf || !sl || !hrl_bake_rgb) {
+		hrl_bake_done = true;
+		DL_RunLog("dl shade: baked %i faces\n", hrl_bake_faces);
+		return true;
+	}
+
+	budget = 24576;
+	pn = (float *)malloc((size_t)budget * 6 * sizeof(float));
+	out = (float *)malloc((size_t)budget * 3 * sizeof(float));
+	{
+		int *at = (int *)malloc((size_t)budget * 2 * sizeof(int));
+		if (!pn || !out || !at) {
+			free(pn);
+			free(out);
+			free(at);
+			return false;
+		}
+		n = 0;
+		while (n < budget && hrl_bake_ti < sl->h) {
+			vec3_t pos, normal;
+			if (HRL_TexelPos(surf, hrl_bake_si, hrl_bake_ti, pos, normal)) {
+				float *d = pn + n * 6;
+				d[0] = pos[0]; d[1] = pos[1]; d[2] = pos[2];
+				d[3] = normal[0]; d[4] = normal[1]; d[5] = normal[2];
+				at[n * 2] = hrl_bake_si;
+				at[n * 2 + 1] = hrl_bake_ti;
+				n++;
+			}
+			if (++hrl_bake_si >= sl->w) {
+				hrl_bake_si = 0;
+				hrl_bake_ti++;
+			}
+		}
+		if (n > 0 && !DL_GPU_BakeLuxels(n, pn, sky, scale, 1.0f / 48.0f, 4, 1u, out)) {
+			free(pn);
+			free(out);
+			free(at);
+			return false;
+		}
+		for (i = 0; i < n; i++) {
+			float *dst = hrl_bake_rgb + ((size_t)at[i * 2 + 1] * (size_t)sl->w + (size_t)at[i * 2]) * 3;
+			dst[0] = out[i * 3 + 0];
+			dst[1] = out[i * 3 + 1];
+			dst[2] = out[i * 3 + 2];
+		}
+		free(pn);
+		free(out);
+		free(at);
+	}
+	if (hrl_bake_ti >= sl->h && HRL_CommitFace(surf, sl)) {
+		if (hrl_bake_idx >= 0 && hrl_bake_idx < hrl_nslots)
+			hrl_bake_mark[hrl_bake_idx] = 1;
+		free(hrl_bake_rgb);
+		hrl_bake_rgb = NULL;
+		hrl_bake_faces++;
+		if (hrl_bake_faces == 1 || (hrl_bake_faces % 200) == 0)
+			DL_RunLog("dl shade: %i/%i faces\n", hrl_bake_faces, nsurf);
+	}
+	return true;
+}
+
+static qboolean DL_PushGpuSpots(void)
+{
+	float tanx, tany, sky, scale;
+	int x, y, nlit = 0;
+	msurface_t *cleared[768];
+	int ncleared = 0;
+	int i;
+
+	if (!r_worldmodel)
+		return false;
+	HRL_EnsureWorld();
+	tanx = tanf(r_newrefdef.fov_x * M_PI_DIV_360);
+	tany = tanf(r_newrefdef.fov_y * M_PI_DIV_360);
+	sky = dl_skylight ? dl_skylight->value : 2.4f;
+	scale = dl_lightscale ? dl_lightscale->value : 1.35f;
+	if (!DL_GPU_PathTrace(DL_SPOT_W, DL_SPOT_H, tanx, tany,
+		r_origin, viewAxis[0], viewAxis[1], viewAxis[2],
+		sky, scale, 0, 1, dl_frame_seed, dl_spot_rgb, dl_spot_z, false))
+		return false;
+
+	/* Same settle as path tracing: blend while the view holds, replace it when it moves. */
+	{
+		vec3_t delta;
+		float moved, rot, blend, keep;
+		VectorSubtract(r_origin, dl_prev_org, delta);
+		moved = VectorLength(delta);
+		rot = 1.0f - DotProduct(viewAxis[0], dl_prev_fwd);
+		if (!dl_spot_acc_init || moved > 12.0f || rot > 0.04f)
+			blend = 1.0f;
+		else if (moved > 2.0f || rot > 0.004f)
+			blend = 0.45f;
+		else
+			blend = 0.18f;
+		dl_spot_acc_init = 1;
+		keep = 1.0f - blend;
+		for (i = 0; i < DL_SPOT_W * DL_SPOT_H * 3; i++)
+			dl_spot_acc[i] = dl_spot_acc[i] * keep + dl_spot_rgb[i] * blend;
+		VectorCopy(r_origin, dl_prev_org);
+		VectorCopy(viewAxis[0], dl_prev_fwd);
+	}
+	DL_BuildShadeRegions();
+
+	/* Spots are the path image, drawn on the view. Do not blank lightmaps. */
+	ncleared = 768;
+	for (i = 0; i < r_worldmodel->numsurfaces && ncleared < 768; i++) {
+		msurface_t *surf = r_worldmodel->surfaces + i;
+		int smax, tmax, size;
+		if (surf->visframe != r_framecount)
+			continue;
+		if (!surf->samples || !surf->texinfo)
+			continue;
+		if (surf->texinfo->flags & (SURF_SKY | SURF_WARP | SURF_TRANS33 | SURF_TRANS66))
+			continue;
+		smax = (surf->extents[0] >> 4) + 1;
+		tmax = (surf->extents[1] >> 4) + 1;
+		size = smax * tmax;
+		if (size < 1 || size > 34 * 34)
+			continue;
+		if (!DL_EnsureSurfCache(surf, size))
+			continue;
+		memset(surf->dl_light, 0, (size_t)size * 3 * sizeof(float));
+		surf->dl_baked = 1;
+		surf->dl_dirty = 1;
+		surf->cached_light[0] = -999.0f;
+		cleared[ncleared++] = surf;
+	}
+
+	/* Last frame's light comes off. This frame paints the current rays. */
+	for (i = 0; i < dl_tiny_nprev; i++)
+		HRL_ClearSlot(dl_tiny_prev[i]);
+	dl_tiny_nprev = 0;
+	for (y = 0; y < DL_SPOT_H; y++) {
+		float ny = (1.0f - 2.0f * ((y + 0.5f) / (float)DL_SPOT_H)) * tany;
+		for (x = 0; x < DL_SPOT_W; x++) {
+			int pi = y * DL_SPOT_W + x;
+			const float *c = dl_spot_acc + pi * 3;
+			float ze = dl_spot_z[pi];
+			float nx, df, t;
+			vec3_t dir, start;
+			dl_hit_t hit;
+			msurface_t *surf;
+			int ls, lt, smax, tmax, size;
+			float *dst;
+
+			/* Tonemap a copy for the compare dump. */
+			{
+				float r = c[0] * 2.6f, g = c[1] * 2.6f, b = c[2] * 2.6f;
+				r = r / (1.0f + r * 0.65f);
+				g = g / (1.0f + g * 0.65f);
+				b = b / (1.0f + b * 0.65f);
+				dl_spot_path_px[pi * 3 + 0] = (byte)(r > 1.0f ? 255 : (r < 0.0f ? 0 : (int)(r * 255.0f)));
+				dl_spot_path_px[pi * 3 + 1] = (byte)(g > 1.0f ? 255 : (g < 0.0f ? 0 : (int)(g * 255.0f)));
+				dl_spot_path_px[pi * 3 + 2] = (byte)(b > 1.0f ? 255 : (b < 0.0f ? 0 : (int)(b * 255.0f)));
+			}
+			/* Shadow stays empty. Lit pixels belong to a shade region. */
+			if (dl_shade_comp[pi] < 0 || ze < 8.0f || ze > 9000.0f)
+				continue;
+			nx = (2.0f * ((x + 0.5f) / (float)DL_SPOT_W) - 1.0f) * tanx;
+			dir[0] = viewAxis[0][0] - viewAxis[1][0] * nx + viewAxis[2][0] * ny;
+			dir[1] = viewAxis[0][1] - viewAxis[1][1] * nx + viewAxis[2][1] * ny;
+			dir[2] = viewAxis[0][2] - viewAxis[1][2] * nx + viewAxis[2][2] * ny;
+			VectorNormalize(dir);
+			df = DotProduct(dir, viewAxis[0]);
+			if (df < 0.08f)
+				continue;
+			/*
+			 * Probe just in front of the GPU hit. A trace from the eye
+			 * stops on a sky portal and never reaches the lit wall.
+			 */
+			t = ze / df;
+			if (t < 12.0f)
+				continue;
+			VectorMA(r_origin, t - 8.0f, dir, start);
+			if (!DL_Trace(start, dir, 0.0f, 24.0f, &hit) || hit.sky || hit.is_entity || !hit.surf)
+				continue;
+			surf = hit.surf;
+			if (!surf->texinfo || !surf->samples)
+				continue;
+			if (surf->texinfo->flags & (SURF_SKY | SURF_WARP | SURF_TRANS33 | SURF_TRANS66))
+				continue;
+			if (surf->cached_light[1] != (float)r_framecount) {
+				surf->cached_light[1] = (float)r_framecount;
+				if (dl_tiny_nprev < DL_SPOT_PREV)
+					dl_tiny_prev[dl_tiny_nprev++] = surf;
+			}
+			{
+				int comp = dl_shade_comp[pi];
+				int edge = 0;
+				int dir, rad;
+				float pix;
+				for (dir = 0; dir < 4; dir++) {
+					int qx = x + (dir == 0) - (dir == 1);
+					int qy = y + (dir == 2) - (dir == 3);
+					if (qx < 0 || qy < 0 || qx >= DL_SPOT_W || qy >= DL_SPOT_H
+						|| dl_shade_band[qy * DL_SPOT_W + qx] != dl_shade_band[pi])
+						edge = 1;
+				}
+				/* Cover the gap to the diagonal ray, out to three times the old reach. */
+				pix = t * tanx * 2.0f / (float)DL_SPOT_W;
+				rad = (int)(pix * 0.75f + 0.5f);
+				if (rad < 1)
+					rad = 1;
+				if (edge && rad > 1)
+					rad = (rad + 1) / 2;
+				HRL_Paint(surf, hit.pos, dl_shade_col[comp], rad);
+			}
+			nlit++;
+		}
+	}
+	for (i = 0; i < dl_tiny_nprev; i++)
+		HRL_Upload(dl_tiny_prev[i]);
+
+	if (dl_compare && dl_compare->integer) {
+		static int cmp_tick;
+		cmp_tick++;
+		if ((cmp_tick % 25) == 0) {
+			dl_spot_cmp_serial++;
+			DL_WriteTGA("/tmp/q2_cmp_path.tga", dl_spot_path_px, DL_SPOT_W, DL_SPOT_H);
+		}
+	}
+	(void)cleared;
+	(void)ncleared;
+	return true;
+}
+
+void R_DynLightSpotOverlay(void)
+{
+	/* World stays raster. Spots are tiny projectile lights, not a path picture. */
+	return;
+#if 0
+	if (!dl_spot_acc_init || !R_DynLightActive() || R_DynLightPathMode())
+		return;
+	if (!dl_tex_ready) {
+		qglGenTextures(1, &dl_texnum);
+		dl_tex_ready = true;
+	}
+	GL_EnableMultitexture(false);
+	GL_Bind(dl_texnum);
+	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+	qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+	qglTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, DL_SPOT_W, DL_SPOT_H, 0,
+		GL_RGB, GL_UNSIGNED_BYTE, dl_spot_path_px);
+
+	qglMatrixMode(GL_PROJECTION);
+	qglPushMatrix();
+	qglLoadIdentity();
+	qglOrtho(0, r_newrefdef.width, r_newrefdef.height, 0, -99999, 99999);
+	qglMatrixMode(GL_MODELVIEW);
+	qglPushMatrix();
+	qglLoadIdentity();
+
+	qglDisable(GL_DEPTH_TEST);
+	qglDisable(GL_CULL_FACE);
+	qglDisable(GL_ALPHA_TEST);
+	qglEnable(GL_TEXTURE_2D);
+	qglDisable(GL_BLEND);
+	GL_TexEnv(GL_REPLACE);
+	qglColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+
+	qglBegin(GL_QUADS);
+	qglTexCoord2f(0, 0);
+	qglVertex2i(0, 0);
+	qglTexCoord2f(1, 0);
+	qglVertex2i(r_newrefdef.width, 0);
+	qglTexCoord2f(1, 1);
+	qglVertex2i(r_newrefdef.width, r_newrefdef.height);
+	qglTexCoord2f(0, 1);
+	qglVertex2i(0, r_newrefdef.height);
+	qglEnd();
+
+	qglColor4fv(colorWhite);
+	qglBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	qglDisable(GL_BLEND);
+	qglEnable(GL_DEPTH_TEST);
+	qglEnable(GL_CULL_FACE);
+	qglMatrixMode(GL_PROJECTION);
+	qglPopMatrix();
+	qglMatrixMode(GL_MODELVIEW);
+	qglPopMatrix();
+#endif
+}
+
+void R_DynLightGrabCompare(void)
+{
+	static int grab_serial;
+	int w, h;
+	byte *rgb;
+
+	if (!dl_compare || !dl_compare->integer || !r_newrefdef.width || !r_newrefdef.height)
+		return;
+	if (dl_spot_cmp_serial == grab_serial)
+		return;
+	w = r_newrefdef.width;
+	h = r_newrefdef.height;
+	if (w < 16 || h < 16 || w > 4096 || h > 4096)
+		return;
+	rgb = (byte *)malloc((size_t)w * (size_t)h * 3);
+	if (!rgb)
+		return;
+	qglReadPixels(r_newrefdef.x, r_newrefdef.y, w, h, GL_RGB, GL_UNSIGNED_BYTE, rgb);
+	DL_WriteTGA("/tmp/q2_cmp_hybrid.tga", rgb, w, h);
+	free(rgb);
+	grab_serial = dl_spot_cmp_serial;
+	{
+		FILE *f = fopen("/tmp/q2_cmp_ready", "w");
+		if (f) {
+			fprintf(f, "%i\n", grab_serial);
+			fclose(f);
+		}
+	}
+}
+#else
+void R_DynLightGrabCompare(void) {}
+void R_DynLightSpotOverlay(void) {}
+qboolean R_HiresLightBind(const msurface_t *surf, int *texnum)
+{
+	(void)surf;
+	(void)texnum;
+	return false;
+}
+void R_HiresLightTexCoord(const msurface_t *surf, const float *xyz, float *s, float *t)
+{
+	(void)surf;
+	(void)xyz;
+	if (s)
+		*s = 0.0f;
+	if (t)
+		*t = 0.0f;
+}
+qboolean R_HiresLightEnv(qboolean overbright)
+{
+	(void)overbright;
+	return false;
+}
+#endif
+
+static int DL_PushRayDlights(void)
+{
+	vec3_t origin, dir, right, up;
+	float tanx, tany, sky;
+	int ix, iy, k;
+
+	dl_ray_pushed = 0;
+	dl_ray_sky_seen = 0;
+	sky = dl_skylight ? dl_skylight->value : 2.4f;
+	if (sky <= 0.01f || !r_worldmodel)
+		return 0;
+
+	tanx = tanf(r_newrefdef.fov_x * M_PI_DIV_360);
+	tany = tanf(r_newrefdef.fov_y * M_PI_DIV_360);
+	VectorCopy(r_origin, origin);
+	DL_LightVisiblePortals();
+
+	/* Upward cone from the player. The hole that lights this room is often
+	 * above the view, and path tracing still paints the floor and walls. */
+	for (k = 0; k < 10 && dl_ray_pushed < DL_RAY_DL_MAX; k++) {
+		float a = (float)k * (2.0f * (float)M_PI / 10.0f);
+		dir[0] = cosf(a) * 0.55f;
+		dir[1] = sinf(a) * 0.55f;
+		dir[2] = 1.0f;
+		VectorNormalize(dir);
+		DL_ConsiderRay(origin, dir);
+	}
+
+	/* Upper view first. Ceiling holes sit high; a uniform grid misses them
+	 * and the sky hit was the only proof those walls should be lit. */
+	for (iy = 0; iy < 4 && dl_ray_pushed < DL_RAY_DL_MAX; iy++) {
+		float ny = (0.20f + iy * 0.25f) * tany;
+		for (ix = 0; ix < 6 && dl_ray_pushed < DL_RAY_DL_MAX; ix++) {
+			float nx = (2.0f * ((ix + 0.5f) / 6.0f) - 1.0f) * tanx;
+			dir[0] = viewAxis[0][0] - viewAxis[1][0] * nx + viewAxis[2][0] * ny;
+			dir[1] = viewAxis[0][1] - viewAxis[1][1] * nx + viewAxis[2][1] * ny;
+			dir[2] = viewAxis[0][2] - viewAxis[1][2] * nx + viewAxis[2][2] * ny;
+			VectorNormalize(dir);
+			DL_ConsiderRay(origin, dir);
+		}
+	}
+
+	/* View grid — the walls on screen that path tracing would light. */
+	for (iy = 0; iy < 5 && dl_ray_pushed < DL_RAY_DL_MAX; iy++) {
+		float ny = (1.0f - 2.0f * ((iy + 0.5f) / 5.0f)) * tany;
+		for (ix = 0; ix < 8 && dl_ray_pushed < DL_RAY_DL_MAX; ix++) {
+			float nx = (2.0f * ((ix + 0.5f) / 8.0f) - 1.0f) * tanx;
+			dir[0] = viewAxis[0][0] - viewAxis[1][0] * nx + viewAxis[2][0] * ny;
+			dir[1] = viewAxis[0][1] - viewAxis[1][1] * nx + viewAxis[2][1] * ny;
+			dir[2] = viewAxis[0][2] - viewAxis[1][2] * nx + viewAxis[2][2] * ny;
+			VectorNormalize(dir);
+			DL_ConsiderRay(origin, dir);
+		}
+	}
+
+	/* Room around the player, so a lit wall just off-screen still activates. */
+	VectorCopy(viewAxis[1], right);
+	VectorCopy(viewAxis[2], up);
+	for (k = 0; k < 8 && dl_ray_pushed < DL_RAY_DL_MAX; k++) {
+		float a = (float)k * (2.0f * (float)M_PI / 8.0f);
+		float c = cosf(a);
+		float s = sinf(a);
+		dir[0] = viewAxis[0][0] * c + right[0] * s + up[0] * 0.15f;
+		dir[1] = viewAxis[0][1] * c + right[1] * s + up[1] * 0.15f;
+		dir[2] = viewAxis[0][2] * c + right[2] * s + up[2] * 0.15f;
+		VectorNormalize(dir);
+		DL_ConsiderRay(origin, dir);
+	}
+	VectorSet(dir, 0.0f, 0.0f, -1.0f);
+	DL_ConsiderRay(origin, dir);
+	dir[0] = viewAxis[0][0] * 0.25f;
+	dir[1] = viewAxis[0][1] * 0.25f;
+	dir[2] = 1.0f;
+	VectorNormalize(dir);
+	DL_ConsiderRay(origin, dir);
+	return dl_ray_pushed;
+}
+
+/*
+ * Hybrid emit: fixture SoftDlights, then sky/sun rays as projectile-style
+ * dlights on the surfaces they hit. Stock projectile/muzzle dlights arrive
+ * via R_PushDlights before this. Bake stays black.
  */
 static void DL_PushEmitDlights(void)
 {
@@ -4785,6 +6509,7 @@ static void DL_PushEmitDlights(void)
 	int nbest = 0;
 	const float fix_r = 1.00f, fix_g = 0.38f, fix_b = 0.10f;
 	int fixture_slots = 12;
+	int ray_added = 0;
 
 	if (!r_worldmodel)
 		return;
@@ -4835,13 +6560,32 @@ static void DL_PushEmitDlights(void)
 		added++;
 	}
 
-	if (added && r_speeds && r_speeds->integer)
-		Com_Printf("dl emit SoftDlights fix=%i\n", added);
+	ray_added = DL_PushRayDlights();
+
+	if ((added || ray_added) && r_speeds && r_speeds->integer)
+		Com_Printf("dl emit SoftDlights fix=%i ray=%i\n", added, ray_added);
 	{
+		/* Portal pick changes every few frames while you turn. Log only
+		 * after the same counts hold, so the console does not scroll. */
 		static int last_logged_fix = -1;
-		if (added && added != last_logged_fix) {
-			last_logged_fix = added;
-			DL_RunLog("dl emit SoftDlights fix=%i (black hybrid)\n", added);
+		static int last_logged_ray = -1;
+		static int hold_fix = -1;
+		static int hold_ray = -1;
+		static int hold_frames = 0;
+
+		if (added != hold_fix || ray_added != hold_ray) {
+			hold_fix = added;
+			hold_ray = ray_added;
+			hold_frames = 0;
+		} else if (hold_frames < 20) {
+			hold_frames++;
+			if (hold_frames == 20 &&
+				(hold_fix != last_logged_fix || hold_ray != last_logged_ray)) {
+				last_logged_fix = hold_fix;
+				last_logged_ray = hold_ray;
+				DL_RunLog("dl emit SoftDlights fix=%i ray=%i sky=%i (hybrid)\n",
+					hold_fix, hold_ray, dl_ray_sky_seen);
+			}
 		}
 	}
 }
@@ -5034,6 +6778,7 @@ void R_DynLightInit(void)
 	dl_dump = Cvar_Get("dl_dump", "0", 0);
 	dl_focus = Cvar_Get("dl_focus", "0", CVAR_ARCHIVE);
 	dl_debug = Cvar_Get("dl_debug", "0", 0);
+	dl_compare = Cvar_Get("dl_compare", "0", 0);
 #ifdef __APPLE__
 	dl_gpu = Cvar_Get("dl_gpu", "1", CVAR_ARCHIVE);
 #else

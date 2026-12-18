@@ -1187,10 +1187,12 @@ extern "C" qboolean DL_GPU_EnsureWorld(void)
 	return DLG_BuildWorld();
 }
 
+static qboolean DLG_RestoreWorldBVH(void);
+
 extern "C" qboolean DL_GPU_PathTrace(int w, int h, float tanx, float tany,
 	const float origin[3], const float forward[3], const float left[3], const float up[3],
 	float skylight, float lightscale, int bounces, int spp, unsigned seed,
-	float *outRGB, float *outZ)
+	float *outRGB, float *outZ, qboolean with_entities)
 {
 	dlg_uniforms_t *u;
 	id<MTLCommandBuffer> cmd;
@@ -1203,9 +1205,14 @@ extern "C" qboolean DL_GPU_PathTrace(int w, int h, float tanx, float tany,
 		return false;
 	if (!DL_GPU_EnsureWorld())
 		return false;
-	/* Merge weapon / monsters / items into the BVH for this view. */
-	if (!DLG_BuildFrameWithEntities())
+	/* Fullscreen path merges weapon/monsters/items. Hybrid spot lights
+	 * only need the cached world BVH — rebuilding it every frame is the hitch. */
+	if (with_entities) {
+		if (!DLG_BuildFrameWithEntities())
+			return false;
+	} else if (!DLG_RestoreWorldBVH()) {
 		return false;
+	}
 
 	need = (size_t)w * (size_t)h * 3 * sizeof(float);
 	if (!dlg_outBuf || dlg_out_cap < need) {
